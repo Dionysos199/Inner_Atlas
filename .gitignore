@@ -1,0 +1,18 @@
+# Sensitive personal data
+data/
+.env
+.env.*
+secrets/
+*.pem
+*.key
+
+# Python environments
+.venv/
+venv/
+env/
+
+# Generated files
+output/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/

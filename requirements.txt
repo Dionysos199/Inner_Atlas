@@ -1,0 +1,11 @@
+pandas
+numpy
+requests
+rank_bm25
+dateparser
+matplotlib
+sentence-transformers
+jupyter
+pytest
+pypdf
+streamlit
