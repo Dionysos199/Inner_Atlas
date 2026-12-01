@@ -39,7 +39,7 @@ if "entries" not in st.session_state:
 
 with st.sidebar:
     st.header("Journal data")
-    data_choice = st.radio("Choose entries", ["Sample data", "Upload CSV"])
+    data_choice = st.radio("Choose entries", ["Sample data", "Upload file"])
     if data_choice == "Sample data":
         if st.session_state.entries_source != "Sample data":
             st.session_state.entries = ingest.load_entries(config.DATA / "sample_entries.csv")
@@ -47,15 +47,18 @@ with st.sidebar:
             clear_derived_state()
         st.caption("The bundled sample is synthetic.")
     else:
-        uploaded_csv = st.file_uploader("CSV with date and text columns", type=["csv"])
-        if st.button("Load uploaded journal", disabled=uploaded_csv is None):
+        uploaded_file = st.file_uploader(
+            "Upload journal entries",
+            type=["csv", "json", "jsonl"],
+        )
+        if st.button("Load uploaded journal", disabled=uploaded_file is None):
             try:
-                st.session_state.entries = ingest.load_entries(uploaded_csv)
-                st.session_state.entries_source = uploaded_csv.name
+                st.session_state.entries = ingest.load_entries(uploaded_file)
+                st.session_state.entries_source = uploaded_file.name
                 clear_derived_state()
                 st.success(f"Loaded {len(st.session_state.entries)} entries.")
             except Exception as exc:
-                st.error(f"Could not load the CSV: {exc}")
+                st.error(f"Could not load the uploaded journal: {exc}")
 
 entries = st.session_state.entries
 if entries is None:

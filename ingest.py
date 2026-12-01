@@ -10,7 +10,17 @@ import pandas as pd
 
 def load_entries(path):
     if hasattr(path, "read"):
-        df = pd.read_csv(path)
+        suffix = Path(getattr(path, "name", "")).suffix.lower()
+        if hasattr(path, "seek"):
+            path.seek(0)
+        if suffix == ".json":
+            df = pd.read_json(path)
+        elif suffix == ".jsonl":
+            df = pd.read_json(path, lines=True)
+        elif suffix in ("", ".csv"):
+            df = pd.read_csv(path)
+        else:
+            raise ValueError("Use a .csv, .jsonl or .json file")
     else:
         path = Path(path)
         if path.is_dir():

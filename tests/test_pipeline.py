@@ -43,6 +43,21 @@ def test_ingest_uploaded_csv():
     assert e.iloc[0].id == "N001" and e.iloc[0].source == "journal"
 
 
+def test_ingest_uploaded_json_formats():
+    class UploadedText(StringIO):
+        def __init__(self, text, name):
+            super().__init__(text)
+            self.name = name
+
+    content = '[{"date":"2026-02-10","text":"Headache today"}]'
+    json_entries = ingest.load_entries(UploadedText(content, "entries.json"))
+    jsonl_entries = ingest.load_entries(
+        UploadedText('{"date":"2026-02-10","text":"Headache today"}\n', "entries.jsonl")
+    )
+    assert json_entries.equals(jsonl_entries)
+    assert json_entries.iloc[0].id == "N001"
+
+
 def test_dates():
     d = date(2026, 2, 10)
     assert timeline.resolve_date("Yesterday", "", d) == ("2026-02-09", "parsed")
