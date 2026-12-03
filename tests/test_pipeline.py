@@ -1,15 +1,18 @@
+import json
 import sys
-from datetime import date
+from datetime import date, timedelta
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tests"))
 
 from mock_llm import mock_chat
-import ingest, extract, timeline, retrieve, chat, brief, patterns, evaluate
+import ingest, extract, timeline, timeline_cache, retrieve, chat, brief, patterns, evaluate
 
 
 def fake_encoder(texts):
@@ -56,6 +59,449 @@ def test_ingest_uploaded_json_formats():
     )
     assert json_entries.equals(jsonl_entries)
     assert json_entries.iloc[0].id == "N001"
+
+
+def cache_test_entries():
+    return pd.DataFrame([
+        {"id": "N001", "date": date(2026, 2, 10), "text": "Headache today", "source": "journal"},
+        {"id": "N002", "date": date(2026, 2, 11), "text": "Fatigue yesterday", "source": "journal"},
+    ])
+
+
+def cache_test_entries_of_size(count):
+    start_date = date(2026, 2, 10)
+    return pd.DataFrame([
+        {
+            "id": f"N{index:03}",
+            "date": start_date + timedelta(days=index),
+            "text": f"Entry {index}",
+            "source": "journal",
+        }
+        for index in range(count)
+    ])
+
+
+def fake_cache_extractor(calls):
+    def run(entries_df, prompt="v1"):
+        calls.append(entries_df["id"].astype(str).tolist())
+        events = []
+        statuses = {}
+        for row in entries_df.itertuples():
+            statuses[str(row.id)] = "ok"
+            events.append({
+                "event_id": f"{row.id}.1",
+                "entry_id": str(row.id),
+                "date": row.date.isoformat(),
+                "date_method": "entry_date",
+                "event_type": "symptom",
+                "name": row.text,
+                "details": "",
+                "severity": "none",
+                "direction": "none",
+                "evidence_label": "observed_fact",
+                "source_quote": row.text,
+                "quote_ok": True,
+                "prompt": prompt,
+            })
+        return events, statuses
+
+    return run
+
+
+def test_timeline_cache_separates_selected_models(tmp_path):
+    entries = pd.DataFrame([{
+        "id": "N001",
+        "date": date(2026, 2, 10),
+        "text": "Synthetic journal entry",
+        "source": "journal",
+    }])
+    calls = []
+
+    def extractor(entries_df, prompt="v1"):
+        calls.append(entries_df["id"].tolist())
+        return [], {"N001": "ok"}
+
+    first = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=extractor, model_id="provider:model-a"
+    )
+    second = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=extractor, model_id="provider:model-b"
+    )
+    cached = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        extract_fn=extractor,
+        model_id="provider:model-b",
+        snapshot_id=second["snapshot_id"],
+    )
+
+    assert calls == [["N001"], ["N001"]]
+    assert cached["action"] == "loaded"
+    assert first["snapshot_id"] != second["snapshot_id"]
+
+
+def test_load_cached_timeline_is_read_only_and_requires_exact_match(tmp_path, monkeypatch):
+    entries = pd.DataFrame([{
+        "id": "N001",
+        "date": date(2026, 2, 10),
+        "text": "Synthetic journal entry",
+        "source": "journal",
+    }])
+    model_id = "provider:model-a"
+    assert timeline_cache.load_cached_timeline(
+        entries, cache_dir=tmp_path, prompt="v2", model_id=model_id
+    ) is None
+    assert not (tmp_path / "snapshots").exists()
+
+    created = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        prompt="v2",
+        model_id=model_id,
+        extract_fn=lambda *args, **kwargs: ([], {"N001": "ok"}),
+    )
+    snapshots = tmp_path / "snapshots"
+    before = {
+        path.name: path.read_bytes()
+        for path in snapshots.iterdir()
+    }
+
+    def unexpected_extraction(*args, **kwargs):
+        pytest.fail("Loading a cached timeline must not extract")
+
+    monkeypatch.setattr(timeline_cache.extract, "extract_all", unexpected_extraction)
+    loaded = timeline_cache.load_cached_timeline(
+        entries,
+        cache_dir=tmp_path,
+        prompt="v2",
+        model_id=model_id,
+        snapshot_id=created["snapshot_id"],
+    )
+    assert loaded is not None and loaded.empty
+    assert timeline_cache.load_cached_timeline(
+        entries, cache_dir=tmp_path, prompt="v1", model_id=model_id
+    ) is None
+    assert timeline_cache.load_cached_timeline(
+        entries, cache_dir=tmp_path, prompt="v2", model_id="provider:model-b"
+    ) is None
+    assert {
+        path.name: path.read_bytes()
+        for path in snapshots.iterdir()
+    } == before
+
+
+def _test_timeline_cache_persists_and_loads_unchanged_journal(tmp_path):
+    entries = cache_test_entries()
+    calls = []
+    extractor = fake_cache_extractor(calls)
+
+    first = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=extractor
+    )
+    assert first["action"] == "extracted"
+    assert calls == [["N001", "N002"]]
+    assert list((tmp_path / "snapshots").glob("*.csv"))
+
+    second = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=extractor
+    )
+    assert second["action"] == "extracted"
+    assert second["snapshot_id"] != first["snapshot_id"]
+    assert calls == [["N001", "N002"], ["N001", "N002"]]
+
+    resumed = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        extract_fn=extractor,
+        snapshot_id=first["snapshot_id"],
+    )
+    assert resumed["action"] == "loaded"
+    assert resumed["timeline"]["event_id"].tolist() == ["N001.1", "N002.1"]
+    assert calls == [["N001", "N002"], ["N001", "N002"]]
+
+
+def test_timeline_cache_persists_and_loads_unchanged_journal():
+    with TemporaryDirectory() as directory:
+        _test_timeline_cache_persists_and_loads_unchanged_journal(Path(directory))
+
+
+def _test_timeline_cache_reextracts_only_modified_entries(tmp_path):
+    calls = []
+    extractor = fake_cache_extractor(calls)
+    entries = cache_test_entries()
+    first = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=extractor
+    )
+
+    changed = entries.copy()
+    changed.loc[changed["id"] == "N002", "text"] = "Fatigue improved"
+    changed = pd.concat([
+        changed,
+        pd.DataFrame([{
+            "id": "N003",
+            "date": date(2026, 2, 12),
+            "text": "Appointment tomorrow",
+            "source": "journal",
+        }]),
+    ], ignore_index=True)
+    result = timeline_cache.extract_or_load(
+        changed,
+        cache_dir=tmp_path,
+        extract_fn=extractor,
+        snapshot_id=first["snapshot_id"],
+    )
+
+    assert result["action"] == "updated"
+    assert result["reused_entries"] == 1
+    assert result["processed_entries"] == 2
+    assert calls == [["N001", "N002"], ["N002", "N003"]]
+    updated_event = result["timeline"].set_index("entry_id").loc["N002"]
+    assert updated_event["source_quote"] == "Fatigue improved"
+    assert "N003.1" in result["timeline"]["event_id"].tolist()
+
+
+def test_timeline_cache_reextracts_only_modified_entries():
+    with TemporaryDirectory() as directory:
+        _test_timeline_cache_reextracts_only_modified_entries(Path(directory))
+
+
+def _test_timeline_cache_does_not_reuse_events_for_different_journal(tmp_path):
+    calls = []
+    extractor = fake_cache_extractor(calls)
+    first_journal = cache_test_entries()
+    timeline_cache.extract_or_load(
+        first_journal, cache_dir=tmp_path, extract_fn=extractor
+    )
+
+    other_journal = first_journal.copy()
+    other_journal["text"] = ["Different journal entry one", "Different journal entry two"]
+    result = timeline_cache.extract_or_load(
+        other_journal, cache_dir=tmp_path, extract_fn=extractor
+    )
+
+    assert result["action"] == "extracted"
+    assert result["reused_entries"] == 0
+    assert calls[-1] == ["N001", "N002"]
+    assert set(result["timeline"]["source_quote"]) == set(other_journal["text"])
+
+
+def test_timeline_cache_does_not_reuse_events_for_different_journal():
+    with TemporaryDirectory() as directory:
+        _test_timeline_cache_does_not_reuse_events_for_different_journal(Path(directory))
+
+
+def _test_timeline_cache_reuses_entries_after_upload_rename(tmp_path):
+    class UploadedJson(StringIO):
+        def __init__(self, content, name):
+            super().__init__(content)
+            self.name = name
+
+    calls = []
+    extractor = fake_cache_extractor(calls)
+    original_upload = UploadedJson(
+        '[{"id":"N001","date":"2026-02-10","text":"Headache today"},'
+        '{"id":"N002","date":"2026-02-11","text":"Fatigue yesterday"}]',
+        "journal.json",
+    )
+    original_entries = ingest.load_entries(original_upload)
+    first = timeline_cache.extract_or_load(
+        original_entries, cache_dir=tmp_path, extract_fn=extractor
+    )
+
+    updated_upload = UploadedJson(
+        '[{"id":"N001","date":"2026-02-10","text":"Headache today"},'
+        '{"id":"N002","date":"2026-02-11","text":"Fatigue improved"},'
+        '{"id":"N003","date":"2026-02-12","text":"New appointment"}]',
+        "journal_updated.json",
+    )
+    updated_entries = ingest.load_entries(updated_upload)
+    result = timeline_cache.extract_or_load(
+        updated_entries,
+        cache_dir=tmp_path,
+        extract_fn=extractor,
+        snapshot_id=first["snapshot_id"],
+    )
+
+    assert original_upload.name == "journal.json"
+    assert updated_upload.name == "journal_updated.json"
+    assert result["action"] == "updated"
+    assert result["reused_entries"] == 1
+    assert result["processed_entries"] == 2
+    assert calls == [["N001", "N002"], ["N002", "N003"]]
+    assert set(result["timeline"]["entry_id"]) == {"N001", "N002", "N003"}
+
+
+def test_timeline_cache_reuses_entries_after_upload_rename():
+    with TemporaryDirectory() as directory:
+        _test_timeline_cache_reuses_entries_after_upload_rename(Path(directory))
+
+
+def test_timeline_cache_resumes_after_interruption(tmp_path):
+    entries = cache_test_entries_of_size(21)
+    interrupted_calls = []
+    successful_extractor = fake_cache_extractor([])
+
+    def interrupt_on_second_batch(entries_df, prompt="v1"):
+        ids = entries_df["id"].astype(str).tolist()
+        interrupted_calls.append(ids)
+        if len(interrupted_calls) == 2:
+            raise RuntimeError("simulated interruption")
+        return successful_extractor(entries_df, prompt=prompt)
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        timeline_cache.extract_or_load(
+            entries, cache_dir=tmp_path, extract_fn=interrupt_on_second_batch
+        )
+
+    interrupted_archive = timeline_cache.list_snapshots(cache_dir=tmp_path)[0]
+    assert interrupted_archive["status"] == "interrupted"
+    cached_csv = next((tmp_path / "snapshots").glob("*.csv"))
+    assert len(pd.read_csv(cached_csv)) == 10
+
+    resumed_calls = []
+    result = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        extract_fn=fake_cache_extractor(resumed_calls),
+        snapshot_id=interrupted_archive["snapshot_id"],
+    )
+
+    assert interrupted_calls == [
+        [f"N{index:03}" for index in range(10)],
+        [f"N{index:03}" for index in range(10, 20)],
+    ]
+    assert resumed_calls == [
+        [f"N{index:03}" for index in range(10, 20)],
+        ["N020"],
+    ]
+    assert len(result["timeline"]) == 21
+
+
+def test_timeline_cache_retries_failed_entries(tmp_path):
+    entries = cache_test_entries_of_size(3)
+    first_successful_extractor = fake_cache_extractor([])
+    first_calls = []
+
+    def fail_one_entry(entries_df, prompt="v1"):
+        first_calls.append(entries_df["id"].astype(str).tolist())
+        events, statuses = first_successful_extractor(entries_df, prompt=prompt)
+        statuses["N001"] = "error: temporary failure"
+        return events, statuses
+
+    first = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=fail_one_entry
+    )
+    retry_calls = []
+    second = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        extract_fn=fake_cache_extractor(retry_calls),
+        snapshot_id=first["snapshot_id"],
+    )
+
+    assert first_calls == [["N000", "N001", "N002"]]
+    assert first["statuses"]["N001"] == "error: temporary failure"
+    assert retry_calls == [["N001"]]
+    assert second["reused_entries"] == 2
+    assert second["processed_entries"] == 1
+    assert second["statuses"] == {"N001": "ok"}
+    assert set(second["timeline"]["entry_id"]) == {"N000", "N001", "N002"}
+
+
+def test_timeline_cache_processes_final_partial_batch(tmp_path):
+    entries = cache_test_entries_of_size(12)
+    calls = []
+
+    result = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=fake_cache_extractor(calls)
+    )
+
+    assert calls == [
+        [f"N{index:03}" for index in range(10)],
+        ["N010", "N011"],
+    ]
+    assert result["processed_entries"] == 12
+    assert len(result["timeline"]) == 12
+
+
+def test_timeline_cache_lists_only_snapshot_pairs_and_available_metadata(tmp_path):
+    entries = cache_test_entries()
+    timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        prompt="v2",
+        model_id="provider:model-a",
+        extract_fn=fake_cache_extractor([]),
+    )
+    snapshots_dir = tmp_path / "snapshots"
+    timeline.save_timeline(
+        timeline.to_timeline([]), snapshots_dir / "orphan.csv"
+    )
+    (snapshots_dir / "metadata-only.json").write_text("{}", encoding="utf-8")
+
+    snapshots = timeline_cache.list_snapshots(cache_dir=tmp_path)
+
+    assert len(snapshots) == 1
+    snapshot = snapshots[0]
+    assert snapshot["event_count"] == 2
+    assert snapshot["completed_entries"] == 2
+    assert snapshot["prompt_version"] == "v2"
+    assert snapshot["model_id"] == "provider:model-a"
+    assert snapshot["status"] == "completed"
+    assert snapshot["expected_entries"] == 2
+    assert snapshot["snapshot_date"] is not None
+
+    snapshot_metadata = snapshot["csv_path"].with_suffix(".json")
+    snapshot_metadata.write_text(
+        json.dumps({
+            "completed": {"N001": "fingerprint"},
+        }),
+        encoding="utf-8",
+    )
+    snapshot_with_metadata = timeline_cache.list_snapshots(cache_dir=tmp_path)[0]
+    assert snapshot_with_metadata["completed_entries"] == 1
+    assert snapshot_with_metadata["prompt_version"] is None
+    assert snapshot_with_metadata["model_id"] is None
+    assert snapshot_with_metadata["status"] == "unknown"
+
+
+def test_timeline_cache_loads_selected_snapshot_without_extraction(tmp_path, monkeypatch):
+    snapshots_dir = tmp_path / "snapshots"
+    snapshots_dir.mkdir()
+    timelines = {
+        "snapshot-a": timeline.to_timeline([{
+            "event_id": "N001.1",
+            "entry_id": "N001",
+            "date": "2026-02-10",
+            "event_type": "symptom",
+            "name": "headache",
+        }]),
+        "snapshot-b": timeline.to_timeline([{
+            "event_id": "N002.1",
+            "entry_id": "N002",
+            "date": "2026-02-11",
+            "event_type": "symptom",
+            "name": "fatigue",
+        }]),
+    }
+    for snapshot_id, timeline_df in timelines.items():
+        timeline.save_timeline(timeline_df, snapshots_dir / f"{snapshot_id}.csv")
+        (snapshots_dir / f"{snapshot_id}.json").write_text(
+            json.dumps({"completed": {}}), encoding="utf-8"
+        )
+
+    def unexpected_extraction(*args, **kwargs):
+        pytest.fail("Loading a snapshot must not run extraction")
+
+    monkeypatch.setattr(timeline_cache.extract, "extract_all", unexpected_extraction)
+    selected = next(
+        snapshot for snapshot in timeline_cache.list_snapshots(tmp_path)
+        if snapshot["snapshot_id"] == "snapshot-b"
+    )
+    loaded = timeline_cache.load_snapshot(selected["csv_path"])
+
+    assert loaded["event_id"].tolist() == ["N002.1"]
+    assert loaded["name"].tolist() == ["fatigue"]
 
 
 def test_dates():
