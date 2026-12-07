@@ -11,6 +11,13 @@ sys.path.insert(0, str(ROOT))
 import timeline_cache
 
 
+@pytest.fixture(autouse=True)
+def disable_extraction_delay(monkeypatch):
+    monkeypatch.setattr(
+        timeline_cache.config, "EXTRACTION_REQUEST_DELAY_SECONDS", 0.0
+    )
+
+
 def _entries():
     return pd.DataFrame([
         {
@@ -81,7 +88,7 @@ def test_resume_requires_selected_archive_and_matching_configuration(tmp_path):
     assert unselected["reused_entries"] == 0
     assert incompatible["compatibility"] == "incompatible"
     assert incompatible["reused_entries"] == 0
-    assert calls == [["N001", "N002"]] * 3
+    assert calls == [["N001"], ["N002"]] * 3
     assert [path.read_bytes() for path in original_paths] == original_contents
 
 
@@ -112,7 +119,7 @@ def test_selected_compatible_archive_reuses_unchanged_entries_without_overwrite(
     assert resumed["compatibility"] == "compatible"
     assert resumed["reused_entries"] == 1
     assert resumed["processed_entries"] == 1
-    assert calls == [["N001", "N002"], ["N002"]]
+    assert calls == [["N001"], ["N002"], ["N002"]]
     assert resumed["snapshot_id"] != original["snapshot_id"]
     assert original_csv.read_bytes() == original_contents
     assert set(resumed["timeline"]["source_quote"]) == {
@@ -146,7 +153,7 @@ def test_legacy_archive_configuration_is_unknown_and_not_reused(tmp_path):
 
     assert result["compatibility"] == "unknown"
     assert result["reused_entries"] == 0
-    assert calls == [["N001", "N002"]]
+    assert calls == [["N001"], ["N002"]]
     assert (snapshots_dir / "legacy.json").read_text(encoding="utf-8") == (
         '{"completed": {"N001": "old fingerprint"}, "model_id": "provider:model-a", '
         '"prompt_version": "v1"}'
@@ -174,3 +181,58 @@ def test_delete_snapshot_removes_only_selected_archive_pair(tmp_path):
     assert unrelated.read_text(encoding="utf-8") == "keep"
     with pytest.raises(ValueError, match="Invalid snapshot ID"):
         timeline_cache.delete_snapshot("..\\unrelated", cache_dir=tmp_path)
+
+
+def test_timeline_cache_reuses_exact_journal_snapshot_and_isolates_journals(tmp_path):
+    entries = _entries()
+    calls = []
+
+    first = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        prompt="v2",
+        model_id="provider:model-a",
+        journal_id="journal-one",
+        extract_fn=_extractor(calls),
+    )
+    reopened = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        prompt="v2",
+        model_id="provider:model-a",
+        journal_id="journal-one",
+        extract_fn=_extractor(calls),
+    )
+    second_journal = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        prompt="v2",
+        model_id="provider:model-a",
+        journal_id="journal-two",
+        extract_fn=_extractor(calls),
+    )
+    rebuilt = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        prompt="v2",
+        model_id="provider:model-a",
+        journal_id="journal-one",
+        force_rebuild=True,
+        extract_fn=_extractor(calls),
+    )
+
+    assert reopened["action"] == "loaded"
+    assert reopened["snapshot_id"] == first["snapshot_id"]
+    assert reopened["processed_entries"] == 0
+    assert second_journal["snapshot_id"] != first["snapshot_id"]
+    assert rebuilt["snapshot_id"] not in {
+        first["snapshot_id"],
+        second_journal["snapshot_id"],
+    }
+    assert calls == [["N001"], ["N002"]] * 3
+    assert {
+        snapshot["snapshot_id"]
+        for snapshot in timeline_cache.list_snapshots(
+            cache_dir=tmp_path, journal_id="journal-one"
+        )
+    } == {rebuilt["snapshot_id"], first["snapshot_id"]}

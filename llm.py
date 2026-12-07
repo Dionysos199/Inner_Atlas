@@ -69,6 +69,40 @@ def openai_compatible_chat(
         ) from exc
 
 
+def test_openai_compatible_connection(model, base_url, api_key, timeout=30):
+    """Make a minimal test request and sanitize provider errors before surfacing them."""
+    messages = [{"role": "user", "content": "Reply with OK."}]
+    try:
+        response_text = openai_compatible_chat(
+            messages,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            temperature=0.0,
+            timeout=timeout,
+        )
+    except requests.HTTPError as exc:
+        response = exc.response
+        status_code = response.status_code if response is not None else None
+        detail = getattr(response, "text", "").strip() if response is not None else ""
+        message = (
+            f"HTTP {status_code}: {detail}"
+            if status_code is not None and detail
+            else str(exc)
+        )
+        if api_key:
+            message = message.replace(api_key, "[REDACTED]")
+        raise RuntimeError(message) from None
+    except Exception as exc:
+        message = str(exc)
+        if api_key:
+            message = message.replace(api_key, "[REDACTED]")
+        raise RuntimeError(message) from None
+
+    if not response_text.strip():
+        raise RuntimeError("The provider returned an empty chat response.")
+
+
 def anthropic_chat(messages, model, api_key, schema=None, temperature=0.0, timeout=600):
     """Call Anthropic's Messages API, converting system messages to its system field."""
     if not model.strip():

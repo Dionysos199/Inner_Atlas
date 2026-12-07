@@ -74,6 +74,61 @@ def test_external_openai_compatible_request(monkeypatch):
     )]
 
 
+def test_gemini_connection_test_uses_configured_model_and_redacts_key(monkeypatch):
+    calls = []
+
+    def mock_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return MockResponse()
+
+    monkeypatch.setattr(llm.requests, "post", mock_post)
+    llm.test_openai_compatible_connection(
+        model="gemini-4-hydrogen",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        api_key="synthetic-secret",
+    )
+
+    assert calls == [(
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        {
+            "headers": {"Authorization": "Bearer synthetic-secret"},
+            "json": {
+                "model": "gemini-4-hydrogen",
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "temperature": 0.0,
+            },
+            "timeout": 30,
+        },
+    )]
+
+
+def test_gemini_connection_error_reports_provider_detail_without_key(monkeypatch):
+    secret = "synthetic-secret"
+
+    class ErrorResponse:
+        status_code = 401
+        headers = {}
+        text = f"Invalid credential {secret}"
+
+        def raise_for_status(self):
+            raise llm.requests.HTTPError(
+                f"401 response containing {secret}", response=self
+            )
+
+    monkeypatch.setattr(llm.requests, "post", lambda *args, **kwargs: ErrorResponse())
+
+    with pytest.raises(RuntimeError) as error:
+        llm.test_openai_compatible_connection(
+            model="gemini-4-hydrogen",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key=secret,
+        )
+
+    assert "HTTP 401" in str(error.value)
+    assert "Invalid credential [REDACTED]" in str(error.value)
+    assert secret not in str(error.value)
+
+
 def test_anthropic_request_converts_system_messages(monkeypatch):
     calls = []
 

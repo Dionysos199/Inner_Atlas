@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import time
 import uuid
 
 import config
@@ -52,7 +53,7 @@ def _new_snapshot_id(journal_hash, snapshots_dir):
             return candidate
 
 
-def _metadata_compatibility(metadata, prompt, model):
+def _metadata_compatibility(metadata, prompt, model, journal_id=None):
     stored_prompt = metadata.get("prompt_version", metadata.get("prompt"))
     stored_model = metadata.get("model_id", metadata.get("model"))
     completed = metadata.get("completed")
@@ -74,6 +75,12 @@ def _metadata_compatibility(metadata, prompt, model):
         return "unknown"
     if stored_prompt != prompt or stored_model != model:
         return "incompatible"
+    if journal_id is not None:
+        stored_journal_id = metadata.get("journal_id")
+        if stored_journal_id is None:
+            return "unknown"
+        if stored_journal_id != journal_id:
+            return "incompatible"
     return "compatible"
 
 
@@ -95,7 +102,7 @@ def _archive_status(metadata):
     return "unknown"
 
 
-def _snapshot_identity(entries_df, prompt, model):
+def _snapshot_identity(entries_df, prompt, model, journal_id=None):
     records = []
     fingerprints = {}
     entry_ids = []
@@ -113,11 +120,21 @@ def _snapshot_identity(entries_df, prompt, model):
         fingerprints[entry_id] = fingerprint
         entry_ids.append(entry_id)
 
-    return fingerprints, len(entry_ids) == len(set(entry_ids)), _digest(records)
+    identity = (
+        _digest({"journal_id": journal_id, "entries": records})
+        if journal_id is not None
+        else _digest(records)
+    )
+    return fingerprints, len(entry_ids) == len(set(entry_ids)), identity
 
 
 def load_cached_timeline(
-    entries_df, prompt="v1", cache_dir=None, model_id=None, snapshot_id=None
+    entries_df,
+    prompt="v1",
+    cache_dir=None,
+    model_id=None,
+    snapshot_id=None,
+    journal_id=None,
 ):
     """Load an exact cached timeline only from an explicitly selected archive."""
     cache_dir = Path(cache_dir) if cache_dir is not None else config.OUT / "timeline_cache"
@@ -126,7 +143,7 @@ def load_cached_timeline(
         return None
     model = model_id or config.LLM_MODEL
     fingerprints, unique_ids, _ = _snapshot_identity(
-        entries_df, prompt, model
+        entries_df, prompt, model, journal_id
     )
 
     snapshot_csv, snapshot_metadata = _snapshot_paths(snapshot_id, snapshots_dir)
@@ -136,14 +153,15 @@ def load_cached_timeline(
     metadata = json.loads(snapshot_metadata.read_text(encoding="utf-8"))
     if (
         not isinstance(metadata, dict)
-        or _metadata_compatibility(metadata, prompt, model) != "compatible"
+        or _metadata_compatibility(metadata, prompt, model, journal_id)
+        != "compatible"
         or metadata.get("completed") != fingerprints
     ):
         return None
     return timeline.load_timeline(snapshot_csv)
 
 
-def list_snapshots(cache_dir=None):
+def list_snapshots(cache_dir=None, journal_id=None):
     """Return metadata for complete snapshot CSV/JSON pairs without changing them."""
     cache_dir = Path(cache_dir) if cache_dir is not None else config.OUT / "timeline_cache"
     snapshots_dir = cache_dir / "snapshots"
@@ -159,12 +177,20 @@ def list_snapshots(cache_dir=None):
         metadata = json.loads(snapshot_metadata.read_text(encoding="utf-8"))
         if not isinstance(metadata, dict):
             raise ValueError(f"Invalid snapshot metadata: {snapshot_metadata}")
+        snapshot_journal_id = metadata.get("journal_id")
+        if (
+            journal_id is not None
+            and snapshot_journal_id not in {None, journal_id}
+        ):
+            continue
         completed = metadata.get("completed")
         modified_at = datetime.fromtimestamp(
             snapshot_csv.stat().st_mtime, tz=timezone.utc
         )
         snapshots.append({
             "snapshot_id": snapshot_csv.stem,
+            "journal_id": snapshot_journal_id,
+            "unassigned": snapshot_journal_id is None,
             "csv_path": snapshot_csv,
             "event_count": len(timeline.load_timeline(snapshot_csv)),
             "completed_entries": len(completed) if isinstance(completed, dict) else None,
@@ -180,6 +206,43 @@ def list_snapshots(cache_dir=None):
         key=lambda snapshot: snapshot["snapshot_date"],
         reverse=True,
     )
+
+
+def find_cached_snapshot(
+    entries_df,
+    prompt="v1",
+    model_id=None,
+    journal_id=None,
+    cache_dir=None,
+):
+    """Find a completed exact snapshot without invoking extraction."""
+    model = model_id or config.LLM_MODEL
+    fingerprints, unique_ids, _ = _snapshot_identity(
+        entries_df, prompt, model, journal_id
+    )
+    if not unique_ids or journal_id is None:
+        return None
+
+    snapshots_dir = (
+        Path(cache_dir) if cache_dir is not None else config.OUT / "timeline_cache"
+    ) / "snapshots"
+    for snapshot in list_snapshots(cache_dir, journal_id=journal_id):
+        if snapshot["unassigned"]:
+            continue
+        _, metadata_path = _snapshot_paths(snapshot["snapshot_id"], snapshots_dir)
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        csv_path, _ = _snapshot_paths(snapshot["snapshot_id"], snapshots_dir)
+        if (
+            isinstance(metadata, dict)
+            and _metadata_compatibility(metadata, prompt, model, journal_id)
+            == "compatible"
+            and metadata.get("status") == "completed"
+            and metadata.get("input_fingerprints") == fingerprints
+            and metadata.get("completed") == fingerprints
+            and csv_path.is_file()
+        ):
+            return snapshot
+    return None
 
 
 def load_snapshot(snapshot_csv):
@@ -206,6 +269,8 @@ def extract_or_load(
     extract_fn=None,
     model_id=None,
     snapshot_id=None,
+    journal_id=None,
+    force_rebuild=False,
 ):
     """Extract into a new archive or resume from the explicitly selected archive."""
     cache_dir = Path(cache_dir) if cache_dir is not None else config.OUT / "timeline_cache"
@@ -214,8 +279,48 @@ def extract_or_load(
 
     model = model_id or config.LLM_MODEL
     fingerprints, unique_ids, journal_hash = _snapshot_identity(
-        entries_df, prompt, model
+        entries_df, prompt, model, journal_id
     )
+    if snapshot_id is None and not force_rebuild and journal_id is not None:
+        candidates = list_snapshots(cache_dir, journal_id=journal_id)
+        for candidate in candidates:
+            if candidate["unassigned"]:
+                continue
+            _, candidate_metadata_path = _snapshot_paths(
+                candidate["snapshot_id"], snapshots_dir
+            )
+            candidate_metadata = json.loads(
+                candidate_metadata_path.read_text(encoding="utf-8")
+            )
+            if (
+                not isinstance(candidate_metadata, dict)
+                or _metadata_compatibility(
+                    candidate_metadata, prompt, model, journal_id
+                )
+                != "compatible"
+                or candidate_metadata.get("input_fingerprints") != fingerprints
+            ):
+                continue
+            candidate_csv, _ = _snapshot_paths(
+                candidate["snapshot_id"], snapshots_dir
+            )
+            if not candidate_csv.is_file():
+                continue
+            if (
+                candidate_metadata.get("status") == "completed"
+                and candidate_metadata.get("completed") == fingerprints
+            ):
+                return {
+                    "timeline": timeline.load_timeline(candidate_csv),
+                    "action": "loaded",
+                    "reused_entries": len(fingerprints),
+                    "processed_entries": 0,
+                    "statuses": {},
+                    "snapshot_id": candidate["snapshot_id"],
+                    "compatibility": "compatible",
+                }
+            snapshot_id = candidate["snapshot_id"]
+            break
     previous_metadata = None
     previous_timeline = None
     source_snapshot_id = None
@@ -227,7 +332,9 @@ def extract_or_load(
         candidate_metadata = json.loads(source_metadata_path.read_text(encoding="utf-8"))
         if not isinstance(candidate_metadata, dict):
             raise ValueError(f"Invalid snapshot metadata: {source_metadata_path}")
-        compatibility = _metadata_compatibility(candidate_metadata, prompt, model)
+        compatibility = _metadata_compatibility(
+            candidate_metadata, prompt, model, journal_id
+        )
         if compatibility == "compatible":
             previous_metadata = candidate_metadata
             previous_timeline = timeline.load_timeline(source_csv)
@@ -283,6 +390,7 @@ def extract_or_load(
             }
     metadata = {
         "schema_version": 2,
+        "journal_id": journal_id,
         "prompt_version": prompt,
         "model_id": model,
         "expected_entries": len(fingerprints),
@@ -301,6 +409,7 @@ def extract_or_load(
         "source_compatibility": compatibility,
     }
     new_events = []
+    processed_entries = 0
 
     if not same_input:
         existing_ids = {snapshot_csv.stem for snapshot_csv in snapshots_dir.glob("*.csv")}
@@ -317,14 +426,15 @@ def extract_or_load(
         _write_json(snapshot_metadata_path, metadata)
 
     try:
-        for start in range(0, len(changed_entries), 10):
-            batch = changed_entries.iloc[start:start + 10]
+        for position in range(len(changed_entries)):
+            batch = changed_entries.iloc[[position]]
             batch_events, batch_statuses = extractor(batch, prompt=prompt)
             new_events.extend(batch_events)
             normalized_statuses = {
                 str(entry_id): status
                 for entry_id, status in batch_statuses.items()
             }
+            processed_entries += len(batch)
             statuses.update(normalized_statuses)
             metadata_statuses.update(normalized_statuses)
             for entry_id, status in normalized_statuses.items():
@@ -338,6 +448,27 @@ def extract_or_load(
             _persist_snapshot(
                 snapshot_csv, snapshot_metadata_path, timeline_df, metadata
             )
+
+            rate_limited = any(
+                isinstance(status, str) and status.startswith("error: HTTP 429")
+                for status in normalized_statuses.values()
+            )
+            if rate_limited:
+                entry_id = str(batch.iloc[0]["id"])
+                pause_status = (
+                    f"paused: not attempted after repeated HTTP 429 on {entry_id}"
+                )
+                for _, pending_row in changed_entries.iloc[position + 1:].iterrows():
+                    pending_id = str(pending_row["id"])
+                    statuses[pending_id] = pause_status
+                    metadata_statuses[pending_id] = pause_status
+                break
+
+            if (
+                position + 1 < len(changed_entries)
+                and config.EXTRACTION_REQUEST_DELAY_SECONDS > 0
+            ):
+                time.sleep(config.EXTRACTION_REQUEST_DELAY_SECONDS)
     except Exception:
         metadata["completed"] = completed
         metadata["statuses"] = metadata_statuses
@@ -370,7 +501,7 @@ def extract_or_load(
             else "updated" if reusable_ids else "extracted"
         ),
         "reused_entries": len(reusable_ids),
-        "processed_entries": len(changed_entries),
+        "processed_entries": processed_entries,
         "statuses": statuses,
         "snapshot_id": target_snapshot_id,
         "compatibility": compatibility,

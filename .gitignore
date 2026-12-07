@@ -3,6 +3,10 @@ data/
 .env
 .env.*
 secrets/
+.streamlit/secrets.toml
+.streamlit/secrets.toml.*
+.streamlit/gemini.toml
+.streamlit/gemini.toml.*
 *.pem
 *.key
 

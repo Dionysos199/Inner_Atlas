@@ -7,12 +7,20 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tests"))
 
 from mock_llm import mock_chat
 import ingest, extract, timeline, timeline_cache, retrieve, chat, brief, patterns, evaluate
+
+
+@pytest.fixture(autouse=True)
+def disable_extraction_delay(monkeypatch):
+    monkeypatch.setattr(
+        timeline_cache.config, "EXTRACTION_REQUEST_DELAY_SECONDS", 0.0
+    )
 
 
 def fake_encoder(texts):
@@ -199,7 +207,7 @@ def _test_timeline_cache_persists_and_loads_unchanged_journal(tmp_path):
         entries, cache_dir=tmp_path, extract_fn=extractor
     )
     assert first["action"] == "extracted"
-    assert calls == [["N001", "N002"]]
+    assert calls == [["N001"], ["N002"]]
     assert list((tmp_path / "snapshots").glob("*.csv"))
 
     second = timeline_cache.extract_or_load(
@@ -207,7 +215,7 @@ def _test_timeline_cache_persists_and_loads_unchanged_journal(tmp_path):
     )
     assert second["action"] == "extracted"
     assert second["snapshot_id"] != first["snapshot_id"]
-    assert calls == [["N001", "N002"], ["N001", "N002"]]
+    assert calls == [["N001"], ["N002"], ["N001"], ["N002"]]
 
     resumed = timeline_cache.extract_or_load(
         entries,
@@ -217,7 +225,7 @@ def _test_timeline_cache_persists_and_loads_unchanged_journal(tmp_path):
     )
     assert resumed["action"] == "loaded"
     assert resumed["timeline"]["event_id"].tolist() == ["N001.1", "N002.1"]
-    assert calls == [["N001", "N002"], ["N001", "N002"]]
+    assert calls == [["N001"], ["N002"], ["N001"], ["N002"]]
 
 
 def test_timeline_cache_persists_and_loads_unchanged_journal():
@@ -254,7 +262,7 @@ def _test_timeline_cache_reextracts_only_modified_entries(tmp_path):
     assert result["action"] == "updated"
     assert result["reused_entries"] == 1
     assert result["processed_entries"] == 2
-    assert calls == [["N001", "N002"], ["N002", "N003"]]
+    assert calls == [["N001"], ["N002"], ["N002"], ["N003"]]
     updated_event = result["timeline"].set_index("entry_id").loc["N002"]
     assert updated_event["source_quote"] == "Fatigue improved"
     assert "N003.1" in result["timeline"]["event_id"].tolist()
@@ -281,7 +289,7 @@ def _test_timeline_cache_does_not_reuse_events_for_different_journal(tmp_path):
 
     assert result["action"] == "extracted"
     assert result["reused_entries"] == 0
-    assert calls[-1] == ["N001", "N002"]
+    assert calls[-2:] == [["N001"], ["N002"]]
     assert set(result["timeline"]["source_quote"]) == set(other_journal["text"])
 
 
@@ -327,7 +335,7 @@ def _test_timeline_cache_reuses_entries_after_upload_rename(tmp_path):
     assert result["action"] == "updated"
     assert result["reused_entries"] == 1
     assert result["processed_entries"] == 2
-    assert calls == [["N001", "N002"], ["N002", "N003"]]
+    assert calls == [["N001"], ["N002"], ["N002"], ["N003"]]
     assert set(result["timeline"]["entry_id"]) == {"N001", "N002", "N003"}
 
 
@@ -341,7 +349,7 @@ def test_timeline_cache_resumes_after_interruption(tmp_path):
     interrupted_calls = []
     successful_extractor = fake_cache_extractor([])
 
-    def interrupt_on_second_batch(entries_df, prompt="v1"):
+    def interrupt_on_second_entry(entries_df, prompt="v1"):
         ids = entries_df["id"].astype(str).tolist()
         interrupted_calls.append(ids)
         if len(interrupted_calls) == 2:
@@ -350,13 +358,13 @@ def test_timeline_cache_resumes_after_interruption(tmp_path):
 
     with pytest.raises(RuntimeError, match="simulated interruption"):
         timeline_cache.extract_or_load(
-            entries, cache_dir=tmp_path, extract_fn=interrupt_on_second_batch
+            entries, cache_dir=tmp_path, extract_fn=interrupt_on_second_entry
         )
 
     interrupted_archive = timeline_cache.list_snapshots(cache_dir=tmp_path)[0]
     assert interrupted_archive["status"] == "interrupted"
     cached_csv = next((tmp_path / "snapshots").glob("*.csv"))
-    assert len(pd.read_csv(cached_csv)) == 10
+    assert len(pd.read_csv(cached_csv)) == 1
 
     resumed_calls = []
     result = timeline_cache.extract_or_load(
@@ -366,14 +374,8 @@ def test_timeline_cache_resumes_after_interruption(tmp_path):
         snapshot_id=interrupted_archive["snapshot_id"],
     )
 
-    assert interrupted_calls == [
-        [f"N{index:03}" for index in range(10)],
-        [f"N{index:03}" for index in range(10, 20)],
-    ]
-    assert resumed_calls == [
-        [f"N{index:03}" for index in range(10, 20)],
-        ["N020"],
-    ]
+    assert interrupted_calls == [["N000"], ["N001"]]
+    assert resumed_calls == [[f"N{index:03}"] for index in range(1, 21)]
     assert len(result["timeline"]) == 21
 
 
@@ -385,7 +387,8 @@ def test_timeline_cache_retries_failed_entries(tmp_path):
     def fail_one_entry(entries_df, prompt="v1"):
         first_calls.append(entries_df["id"].astype(str).tolist())
         events, statuses = first_successful_extractor(entries_df, prompt=prompt)
-        statuses["N001"] = "error: temporary failure"
+        if "N001" in statuses:
+            statuses["N001"] = "error: temporary failure"
         return events, statuses
 
     first = timeline_cache.extract_or_load(
@@ -399,7 +402,7 @@ def test_timeline_cache_retries_failed_entries(tmp_path):
         snapshot_id=first["snapshot_id"],
     )
 
-    assert first_calls == [["N000", "N001", "N002"]]
+    assert first_calls == [["N000"], ["N001"], ["N002"]]
     assert first["statuses"]["N001"] == "error: temporary failure"
     assert retry_calls == [["N001"]]
     assert second["reused_entries"] == 2
@@ -416,10 +419,7 @@ def test_timeline_cache_processes_final_partial_batch(tmp_path):
         entries, cache_dir=tmp_path, extract_fn=fake_cache_extractor(calls)
     )
 
-    assert calls == [
-        [f"N{index:03}" for index in range(10)],
-        ["N010", "N011"],
-    ]
+    assert calls == [[f"N{index:03}"] for index in range(12)]
     assert result["processed_entries"] == 12
     assert len(result["timeline"]) == 12
 
@@ -529,6 +529,175 @@ def test_bad_json_is_survived():
     e = {"id": "N999", "date": date(2026, 1, 1), "text": "x"}
     evs, st = extract.extract_entry(e, llm_fn=lambda *a, **k: "not json at all")
     assert evs == [] and st.startswith("error")
+
+
+def _http_error(status_code, headers=None):
+    class MockHTTPResponse:
+        def __init__(self):
+            self.status_code = status_code
+            self.headers = headers or {}
+
+    return requests.HTTPError(
+        f"{status_code} synthetic API response",
+        response=MockHTTPResponse(),
+    )
+
+
+def test_extract_entry_retries_transient_http_error_and_honors_retry_after(monkeypatch):
+    calls = []
+    delays = []
+    entry = {"id": "N999", "date": date(2026, 1, 1), "text": "Synthetic entry"}
+
+    def mock_llm(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == 1:
+            raise _http_error(429, {"Retry-After": "2"})
+        return '{"events": []}'
+
+    monkeypatch.setattr(extract.time, "sleep", delays.append)
+    events, status = extract.extract_entry(entry, llm_fn=mock_llm)
+
+    assert events == []
+    assert status == "ok"
+    assert len(calls) == 2
+    assert delays == [2.0]
+
+
+def test_extract_entry_uses_exponential_backoff_with_jitter(monkeypatch):
+    calls = []
+    delays = []
+    entry = {"id": "N999", "date": date(2026, 1, 1), "text": "Synthetic entry"}
+
+    def mock_llm(*args, **kwargs):
+        calls.append(None)
+        if len(calls) < 3:
+            raise _http_error(503)
+        return '{"events": []}'
+
+    monkeypatch.setattr(extract.random, "uniform", lambda start, end: 0.25)
+    monkeypatch.setattr(extract.time, "sleep", delays.append)
+    events, status = extract.extract_entry(entry, llm_fn=mock_llm)
+
+    assert events == []
+    assert status == "ok"
+    assert len(calls) == 3
+    assert delays == [1.25, 2.25]
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403])
+def test_extract_entry_does_not_retry_permanent_http_error(monkeypatch, status_code):
+    calls = []
+    delays = []
+    entry = {"id": "N999", "date": date(2026, 1, 1), "text": "Synthetic entry"}
+
+    def mock_llm(*args, **kwargs):
+        calls.append(None)
+        raise _http_error(status_code)
+
+    monkeypatch.setattr(extract.time, "sleep", delays.append)
+    events, status = extract.extract_entry(entry, llm_fn=mock_llm)
+
+    assert events == []
+    assert status.startswith(f"error: HTTP {status_code}")
+    assert len(calls) == 1
+    assert delays == []
+
+
+def test_extract_entry_caps_transient_http_errors_at_three_attempts(monkeypatch):
+    calls = []
+    delays = []
+    entry = {"id": "N999", "date": date(2026, 1, 1), "text": "Synthetic entry"}
+
+    def mock_llm(*args, **kwargs):
+        calls.append(None)
+        raise _http_error(503, {"Retry-After": "0"})
+
+    monkeypatch.setattr(extract.time, "sleep", delays.append)
+    events, status = extract.extract_entry(entry, llm_fn=mock_llm)
+
+    assert events == []
+    assert status.startswith("error: HTTP 503")
+    assert len(calls) == 3
+    assert delays == [0.0, 0.0]
+
+
+def test_extract_all_pauses_after_repeated_rate_limits(monkeypatch):
+    entries = cache_test_entries()
+    calls = []
+
+    def mock_llm(*args, **kwargs):
+        calls.append(None)
+        raise _http_error(429)
+
+    monkeypatch.setattr(extract.time, "sleep", lambda _: None)
+    events, statuses = extract.extract_all(
+        entries, llm_fn=mock_llm, progress=False
+    )
+
+    assert events == []
+    assert len(calls) == 3
+    assert statuses["N001"].startswith("error: HTTP 429")
+    assert statuses["N002"].startswith("paused:")
+
+
+def test_timeline_cache_pauses_after_rate_limit_and_resume_skips_success(tmp_path):
+    entries = cache_test_entries_of_size(3)
+    calls = []
+    successful_extractor = fake_cache_extractor([])
+
+    def stop_after_rate_limit(entries_df, prompt="v1"):
+        entry_id = str(entries_df.iloc[0]["id"])
+        calls.append(entry_id)
+        if entry_id == "N001":
+            return [], {entry_id: "error: HTTP 429: rate limit"}
+        return successful_extractor(entries_df, prompt=prompt)
+
+    first = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=stop_after_rate_limit
+    )
+    assert calls == ["N000", "N001"]
+    assert first["processed_entries"] == 2
+    assert first["statuses"]["N002"].startswith("paused:")
+    snapshot_metadata = (
+        tmp_path / "snapshots" / f"{first['snapshot_id']}.json"
+    )
+    metadata = json.loads(snapshot_metadata.read_text(encoding="utf-8"))
+    assert set(metadata["completed"]) == {"N000"}
+
+    resumed_calls = []
+    resumed = timeline_cache.extract_or_load(
+        entries,
+        cache_dir=tmp_path,
+        extract_fn=fake_cache_extractor(resumed_calls),
+        snapshot_id=first["snapshot_id"],
+    )
+    assert resumed_calls == [["N001"], ["N002"]]
+    assert resumed["reused_entries"] == 1
+    assert set(resumed["timeline"]["entry_id"]) == {"N000", "N001", "N002"}
+
+
+def test_timeline_cache_applies_delay_after_checkpointing_success(tmp_path, monkeypatch):
+    entries = cache_test_entries()
+    calls = []
+    delays = []
+
+    def sleep_after_checkpoint(seconds):
+        delays.append(seconds)
+        metadata_path = next((tmp_path / "snapshots").glob("*.json"))
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        assert set(metadata["completed"]) == {"N001"}
+
+    monkeypatch.setattr(
+        timeline_cache.config, "EXTRACTION_REQUEST_DELAY_SECONDS", 0.5
+    )
+    monkeypatch.setattr(timeline_cache.time, "sleep", sleep_after_checkpoint)
+    result = timeline_cache.extract_or_load(
+        entries, cache_dir=tmp_path, extract_fn=fake_cache_extractor(calls)
+    )
+
+    assert result["processed_entries"] == 2
+    assert calls == [["N001"], ["N002"]]
+    assert delays == [0.5]
 
 
 def test_retrieval_and_chat():

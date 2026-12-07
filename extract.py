@@ -5,10 +5,20 @@ Two prompt versions so you can compare them (a result for the report):
   v2: instructions plus one worked example
 """
 import json
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import random
 import re
+import time
+
+import requests
 from schema import EXTRACTION_SCHEMA, EVENT_TYPES
 from timeline import resolve_date
 import llm as llm_module
+
+TRANSIENT_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_HTTP_ATTEMPTS = 3
+RETRY_BACKOFF_BASE_SECONDS = 1.0
 
 RULES = f"""You turn a patient's journal entry into structured events.
 
@@ -60,6 +70,40 @@ def _parse(raw):
     return json.loads(raw)
 
 
+def _http_error_status(error):
+    response = error.response
+    status_code = response.status_code if response is not None else None
+    if status_code is None:
+        return f"error: {str(error)[:120]}"
+    return f"error: HTTP {status_code}: {str(error)[:120]}"
+
+
+def _retry_after_seconds(response):
+    if response is None:
+        return None
+    retry_after = response.headers.get("Retry-After")
+    if retry_after is None:
+        return None
+    try:
+        return max(0.0, float(retry_after))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(retry_after)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def _retry_delay(error, attempt):
+    retry_after = _retry_after_seconds(error.response)
+    if retry_after is not None:
+        return retry_after
+    exponential_delay = RETRY_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+    return exponential_delay + random.uniform(0.0, RETRY_BACKOFF_BASE_SECONDS)
+
+
 def extract_entry(entry, prompt="v1", llm_fn=None, retries=1):
     """entry: dict/row with id, date (datetime.date), text. Returns (events, status)."""
     llm_fn = llm_fn or llm_module.chat
@@ -68,12 +112,25 @@ def extract_entry(entry, prompt="v1", llm_fn=None, retries=1):
         {"role": "user", "content": f"Entry date: {entry['date']}\nEntry:\n\"\"\"\n{entry['text']}\n\"\"\""},
     ]
     last_err = ""
-    for _ in range(retries + 1):
+    non_http_failures = 0
+    for attempt in range(1, MAX_HTTP_ATTEMPTS + 1):
         try:
             data = _parse(llm_fn(messages, schema=EXTRACTION_SCHEMA))
             break
+        except requests.HTTPError as error:
+            response = error.response
+            status_code = response.status_code if response is not None else None
+            last_err = _http_error_status(error)
+            if status_code not in TRANSIENT_HTTP_STATUS_CODES:
+                return [], last_err
+            if attempt == MAX_HTTP_ATTEMPTS:
+                return [], last_err
+            time.sleep(_retry_delay(error, attempt))
         except Exception as e:  # bad JSON, server hiccup
             last_err = str(e)
+            non_http_failures += 1
+            if non_http_failures >= retries + 1 or attempt == MAX_HTTP_ATTEMPTS:
+                return [], f"error: {last_err[:120]}"
     else:
         return [], f"error: {last_err[:120]}"
 
@@ -106,6 +163,14 @@ def extract_all(entries_df, prompt="v1", llm_fn=None, progress=True):
         evs, st = extract_entry(row.to_dict(), prompt=prompt, llm_fn=llm_fn)
         all_events.extend(evs)
         status[row["id"]] = st
-        if progress and (k % 10 == 0 or k == n):
+        if st.startswith("error: HTTP 429"):
+            for _, pending_row in entries_df.iloc[k:].iterrows():
+                status[pending_row["id"]] = (
+                    f"paused: not attempted after repeated HTTP 429 on {row['id']}"
+                )
+            if progress:
+                print(f"  paused after repeated HTTP 429 at entry {row['id']}")
+            break
+        if progress and n > 1 and (k % 10 == 0 or k == n):
             print(f"  {k}/{n} entries, {len(all_events)} events")
     return all_events, status
