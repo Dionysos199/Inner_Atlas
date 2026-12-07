@@ -2,6 +2,7 @@
 import hashlib
 from datetime import date
 from io import BytesIO
+import uuid
 
 import pandas as pd
 import streamlit as st  # pyright: ignore[reportMissingImports]
@@ -34,6 +35,282 @@ def clear_derived_state():
     st.session_state.pop("active_archive_id", None)
     st.session_state.pop("active_archive_mode", None)
     st.session_state.pop("resume_snapshot_id", None)
+
+
+def _search_documents(entries):
+    entry_docs = [
+        {
+            "id": row.id,
+            "text": row.text,
+            "date": str(row.date),
+            "source": row.source,
+        }
+        for row in entries.itertuples()
+    ]
+    library_docs = library.load_library(config.DATA / "library")
+    return entry_docs, library_docs
+
+
+def _build_search_components(docs, journal_id, llm_fn):
+    retriever = retrieve.Retriever(
+        docs,
+        cache_dir=config.OUT,
+        journal_id=journal_id,
+    )
+    return retriever, chat.JournalChat(retriever, llm_fn=llm_fn)
+
+
+def _install_search_index(entries, journal_id, llm_fn):
+    st.session_state.entries = entries
+    st.session_state.loaded_journal_id = journal_id
+    entry_docs, library_docs = _search_documents(entries)
+    retriever, journal_chat = _build_search_components(
+        entry_docs + library_docs,
+        journal_id,
+        llm_fn,
+    )
+    st.session_state.retriever = retriever
+    st.session_state.journal_chat = journal_chat
+    return len(entry_docs), len(library_docs)
+
+
+_NAVIGATION_WIDGET_KEYS = {
+    "llm_provider",
+    "ollama_model",
+    "external_api_base_url",
+    "external_model",
+    "external_api_key",
+    "anthropic_model",
+    "anthropic_api_key",
+    "gemini_base_url_input",
+    "gemini_model_choice",
+    "gemini_custom_model_id",
+    "gemini_api_key_replacement",
+}
+_NAVIGATION_WIDGET_PREFIXES = (
+    "external_privacy_ack_",
+    "journal_entry_date_",
+)
+
+
+def _save_navigation_widget_state():
+    saved_state = dict(st.session_state.get("_navigation_widget_state", {}))
+    for key in _NAVIGATION_WIDGET_KEYS:
+        if key in st.session_state:
+            saved_state[key] = st.session_state[key]
+    for key in st.session_state:
+        if key.startswith(_NAVIGATION_WIDGET_PREFIXES):
+            saved_state[key] = st.session_state[key]
+    st.session_state["_navigation_widget_state"] = saved_state
+
+
+for _key, _value in st.session_state.get("_navigation_widget_state", {}).items():
+    if _key not in st.session_state:
+        st.session_state[_key] = _value
+
+
+@st.fragment(run_every="1s")
+def _poll_pending_journal_classification():
+    pending = st.session_state.get("pending_journal_entry")
+    if not pending or pending.get("status") != "classifying":
+        return
+    future = pending["future"]
+    if not future.done():
+        st.caption("Checking whether this message is a personal health entry...")
+        return
+
+    try:
+        classification = future.result()
+        if (
+            not isinstance(classification, dict)
+            or not isinstance(
+                classification.get("is_personal_health_report"), bool
+            )
+            or (
+                classification.get("date_phrase") is not None
+                and not isinstance(classification.get("date_phrase"), str)
+            )
+        ):
+            raise ValueError("The classifier returned an invalid result.")
+        if not classification["is_personal_health_report"]:
+            st.session_state.pop("pending_journal_entry", None)
+            st.rerun()
+            return
+        date_phrase = classification.get("date_phrase")
+        entry_date = chat.resolve_entry_date(
+            date_phrase,
+            pending["original_text"],
+            pending["submission_date"],
+        )
+    except Exception:
+        st.session_state.pop("pending_journal_entry", None)
+        st.session_state["journal_detection_notice"] = (
+            "Journal-entry detection was unavailable. Your chat response is "
+            "unaffected, and nothing was saved."
+        )
+        st.rerun()
+        return
+
+    pending["date_phrase"] = date_phrase
+    pending["entry_date"] = entry_date
+    pending["status"] = "proposal"
+    st.session_state.pending_journal_entry = pending
+    st.rerun()
+
+
+def _render_pending_journal_entry(
+    current_journal_id,
+    current_conversation_id,
+    current_journal_name,
+    llm_fn,
+):
+    notice = st.session_state.pop("journal_detection_notice", None)
+    if notice:
+        st.info(notice)
+    saved_notice = st.session_state.pop("journal_entry_saved_notice", None)
+    if saved_notice:
+        st.success(saved_notice)
+    refresh_notice = st.session_state.pop("journal_index_refresh_notice", None)
+    if refresh_notice:
+        st.success(refresh_notice)
+
+    refresh_error = st.session_state.get("journal_index_refresh_error")
+    if refresh_error:
+        if refresh_error["journal_id"] != current_journal_id:
+            st.warning(
+                "A saved entry's search index still needs refreshing. "
+                "Select its journal before retrying."
+            )
+        else:
+            st.warning(
+                "The entry was saved, but the search index could not be refreshed."
+            )
+            st.caption(f"Details: {refresh_error['details']}")
+            if st.button(
+                "Retry index refresh",
+                key=f"retry_search_index_{current_journal_id}",
+            ):
+                try:
+                    with st.spinner("Refreshing the local search index..."):
+                        store = journal_store.JournalStore()
+                        refreshed_entries = store.load_entries(current_journal_id)
+                        entry_count, library_count = _install_search_index(
+                            refreshed_entries,
+                            current_journal_id,
+                            llm_fn,
+                        )
+                except Exception as exc:
+                    st.session_state["journal_index_refresh_error"] = {
+                        "journal_id": current_journal_id,
+                        "details": str(exc),
+                    }
+                    st.error(f"Index refresh retry failed. Details: {exc}")
+                else:
+                    st.session_state.pop("journal_index_refresh_error", None)
+                    st.session_state["journal_index_refresh_notice"] = (
+                        f"Search index refreshed: {entry_count} journal entries "
+                        f"and {library_count} research passages."
+                    )
+                    st.rerun()
+
+    pending = st.session_state.get("pending_journal_entry")
+    if not pending or pending.get("status") != "proposal":
+        return
+
+    changed_context = []
+    if current_journal_id != pending["journal_id"]:
+        changed_context.append("journal")
+    if current_conversation_id != pending["conversation_id"]:
+        changed_context.append("conversation")
+    context_matches = not changed_context
+
+    with st.chat_message("assistant"):
+        st.markdown("**Potential journal entry**")
+        st.text(pending["original_text"])
+        if not context_matches:
+            st.warning(
+                "This proposal cannot be saved because the selected "
+                + " and ".join(changed_context)
+                + " changed. Return to the original journal and conversation, "
+                "or cancel the proposal."
+            )
+
+        date_key = f"journal_entry_date_{pending['token']}"
+        if date_key not in st.session_state:
+            st.session_state[date_key] = pending["entry_date"]
+        with st.form(f"journal_entry_confirmation_{pending['token']}"):
+            st.date_input(
+                "Entry date",
+                key=date_key,
+            )
+            cancel_col, save_col = st.columns(2)
+            cancel = cancel_col.form_submit_button(
+                "Cancel",
+                key=f"cancel_journal_entry_{pending['token']}",
+            )
+            save = save_col.form_submit_button(
+                "Save",
+                type="primary",
+                key=f"save_journal_entry_{pending['token']}",
+                disabled=not context_matches,
+            )
+
+        if cancel:
+            st.session_state.pop("pending_journal_entry", None)
+            st.session_state["journal_detection_notice"] = (
+                "Proposal cancelled. No journal entry was saved."
+            )
+            st.rerun()
+        if save:
+            if (
+                current_journal_id != pending["journal_id"]
+                or current_conversation_id != pending["conversation_id"]
+            ):
+                st.error(
+                    "The selected journal or conversation changed. "
+                    "The proposal was not saved."
+                )
+                return
+            try:
+                store = journal_store.JournalStore()
+                saved_entry = store.append_entry(
+                    pending["journal_id"],
+                    st.session_state[date_key],
+                    pending["original_text"],
+                    source="conversation",
+                )
+            except Exception as exc:
+                st.error(f"Could not save the journal entry. Details: {exc}")
+                return
+
+            st.session_state.pop("pending_journal_entry", None)
+            clear_derived_state()
+            st.session_state["journal_entry_saved_notice"] = (
+                f"Journal entry {saved_entry['entry_id']} was saved."
+            )
+            try:
+                refreshed_entries = store.load_entries(pending["journal_id"])
+                with st.spinner("Refreshing the local search index..."):
+                    entry_count, library_count = _install_search_index(
+                        refreshed_entries,
+                        pending["journal_id"],
+                        llm_fn,
+                    )
+                st.session_state.entries_source = current_journal_name
+                st.session_state.pop("journal_index_refresh_error", None)
+                st.session_state["journal_entry_saved_notice"] = (
+                    f"Journal entry {saved_entry['entry_id']} was saved. "
+                    f"Search index refreshed with {entry_count} journal entries "
+                    f"and {library_count} research passages."
+                )
+            except Exception as exc:
+                st.session_state.retriever = None
+                st.session_state.journal_chat = None
+                st.session_state["journal_index_refresh_error"] = {
+                    "journal_id": pending["journal_id"],
+                    "details": str(exc),
+                }
+            st.rerun()
 
 
 def _chat_history_pairs(messages):
@@ -239,19 +516,24 @@ except Exception as exc:
     st.error(f"Could not load local journals. Details: {exc}")
     st.stop()
 
-search_tab, timeline_tab, brief_tab, journal_tab, settings_tab = st.tabs(
-    [
-        "Search & Chat / Conversations",
-        "Timeline",
-        "Appointment Brief",
-        "Journal",
-        "Settings",
-    ],
-    key="main_tabs",
-    on_change="rerun",
+navigation_items = [
+    "Search & Chat / Conversations",
+    "Timeline",
+    "Appointment Brief",
+    "Journal",
+    "Settings",
+]
+selected_section = st.sidebar.radio(
+    "Navigation",
+    navigation_items,
+    key="main_navigation",
+    label_visibility="collapsed",
+    on_change=_save_navigation_widget_state,
 )
 
-with settings_tab:
+section_slots = {}
+section_slots["Settings"] = st.empty()
+with section_slots["Settings"].container():
     st.subheader("Language model")
     provider = st.selectbox(
         "LLM provider",
@@ -262,9 +544,14 @@ with settings_tab:
             "Google Gemini API",
         ],
         help="Local Ollama is the default. External providers receive the text sent for generation.",
+        key="llm_provider",
     )
     if provider == "Local Ollama":
-        model = st.text_input("Ollama model", value=config.LLM_MODEL).strip()
+        model = st.text_input(
+            "Ollama model",
+            value=config.LLM_MODEL,
+            key="ollama_model",
+        ).strip()
         llm_fn = llm.create_chat_fn("ollama", model=model)
         model_id = f"ollama:{config.OLLAMA_URL}:{model}"
         model_ready = bool(model.strip())
@@ -286,15 +573,32 @@ with settings_tab:
                 "External API base URL",
                 value="https://api.openai.com/v1",
                 help="Must be HTTPS and use the OpenAI-compatible chat-completions API.",
+                key="external_api_base_url",
             ).strip()
-            model = st.text_input("External model name", value="gpt-4o-mini").strip()
-            api_key = st.text_input("API key (optional for some endpoints)", type="password")
+            model = st.text_input(
+                "External model name",
+                value="gpt-4o-mini",
+                key="external_model",
+            ).strip()
+            api_key = st.text_input(
+                "API key (optional for some endpoints)",
+                type="password",
+                key="external_api_key",
+            )
             provider_name = "external provider"
         elif provider == "Anthropic Claude API":
             provider_id = "anthropic"
             base_url = "https://api.anthropic.com"
-            model = st.text_input("Claude model name", value="claude-sonnet-5-5").strip()
-            api_key = st.text_input("Anthropic API key", type="password")
+            model = st.text_input(
+                "Claude model name",
+                value="claude-sonnet-5-5",
+                key="anthropic_model",
+            ).strip()
+            api_key = st.text_input(
+                "Anthropic API key",
+                type="password",
+                key="anthropic_api_key",
+            )
             provider_name = "Claude (Anthropic)"
         else:
             provider_id = "gemini-openai-compatible"
@@ -325,7 +629,10 @@ with settings_tab:
                 )
 
             st.subheader("Gemini configuration")
-            st.text_input("Gemini base URL", key="gemini_base_url_input")
+            st.text_input(
+                "Gemini base URL",
+                key="gemini_base_url_input",
+            )
             model_choice = st.selectbox(
                 "Gemini model",
                 [*gemini_settings.GEMINI_MODELS, "Custom"],
@@ -414,7 +721,8 @@ with settings_tab:
                 message = str(exc).replace(api_key, "[REDACTED]") if api_key else str(exc)
                 st.error(f"Gemini connection failed: {message}")
 
-with journal_tab:
+section_slots["Journal"] = st.empty()
+with section_slots["Journal"].container():
     st.subheader("Journal")
     if "journal_picker_generation" not in st.session_state:
         st.session_state.journal_picker_generation = 0
@@ -534,16 +842,7 @@ with journal_tab:
         f"{selected_journal['source_count']} sources"
     )
 
-    entry_docs = [
-        {
-            "id": row.id,
-            "text": row.text,
-            "date": str(row.date),
-            "source": row.source,
-        }
-        for row in st.session_state.entries.itertuples()
-    ]
-    library_docs = library.load_library(config.DATA / "library")
+    entry_docs, library_docs = _search_documents(st.session_state.entries)
     all_docs = entry_docs + library_docs
     expected_index_path = retrieve.index_cache_path(
         all_docs,
@@ -564,21 +863,28 @@ with journal_tab:
             journal_id=selected_journal_id,
             cache_dir=config.OUT,
         )
+    index_refresh_error = st.session_state.get("journal_index_refresh_error")
+    index_refresh_blocked = bool(
+        index_refresh_error
+        and index_refresh_error["journal_id"] == selected_journal_id
+    )
+    if index_refresh_blocked:
+        cache_status = "outdated"
 
     with st.container(border=True):
         st.subheader("Local search index")
         if cache_status == "ready" and st.session_state.retriever is None:
             try:
                 with st.spinner("Loading the saved search index..."):
-                    st.session_state.retriever = retrieve.Retriever(
-                        all_docs,
-                        cache_dir=config.OUT,
-                        journal_id=selected_journal_id,
-                    )
-                    st.session_state.journal_chat = chat.JournalChat(
+                    (
                         st.session_state.retriever,
-                        llm_fn=llm_fn,
+                        st.session_state.journal_chat,
+                    ) = _build_search_components(
+                        all_docs,
+                        selected_journal_id,
+                        llm_fn,
                     )
+                st.session_state.pop("journal_index_refresh_error", None)
             except Exception as exc:
                 st.error(f"Could not load the saved search index: {exc}")
 
@@ -591,21 +897,21 @@ with journal_tab:
             if st.button(
                 button_label,
                 key="build_search_index",
-                disabled=not all_docs,
+                disabled=not all_docs or index_refresh_blocked,
             ):
                 try:
                     with st.spinner(
                         "Indexing this journal and the research library..."
                     ):
-                        st.session_state.retriever = retrieve.Retriever(
-                            all_docs,
-                            cache_dir=config.OUT,
-                            journal_id=selected_journal_id,
-                        )
-                        st.session_state.journal_chat = chat.JournalChat(
+                        (
                             st.session_state.retriever,
-                            llm_fn=llm_fn,
+                            st.session_state.journal_chat,
+                        ) = _build_search_components(
+                            all_docs,
+                            selected_journal_id,
+                            llm_fn,
                         )
+                    st.session_state.pop("journal_index_refresh_error", None)
                     cache_status = "ready"
                     st.success(
                         f"Indexed {len(entry_docs)} journal entries and "
@@ -628,7 +934,8 @@ if entries is None:
 
 st.caption(f"Current journal: {st.session_state.entries_source} | {len(entries)} entries")
 
-with timeline_tab:
+section_slots["Timeline"] = st.empty()
+with section_slots["Timeline"].container():
     st.subheader("Extraction archives")
     try:
         saved_snapshots = timeline_cache.list_snapshots(
@@ -902,7 +1209,8 @@ with timeline_tab:
         except Exception as exc:
             st.error(f"Could not plot the timeline: {exc}")
 
-with search_tab:
+section_slots["Search & Chat / Conversations"] = st.empty()
+with section_slots["Search & Chat / Conversations"].container():
     st.subheader("Search & Chat / Conversations")
     st.caption(
         f"Current journal: {selected_journal['name']} · {len(entries)} entries"
@@ -1078,9 +1386,16 @@ with search_tab:
         if not model_ready:
             st.caption("Configure the selected LLM provider in Settings to ask a question.")
     elif selected_conversation is not None:
-        st.info("Build the local search index in Journal to enable chat.")
+        if (
+            index_refresh_error
+            and index_refresh_error["journal_id"] == selected_journal_id
+        ):
+            st.info("The saved entry is waiting for an index refresh. Retry below.")
+        else:
+            st.info("Build the local search index in Journal to enable chat.")
 
-with brief_tab:
+section_slots["Appointment Brief"] = st.empty()
+with section_slots["Appointment Brief"].container():
     st.subheader("Prepare an appointment brief")
     timeline_df = st.session_state.timeline_df
     if timeline_df is None or timeline_df.empty:
@@ -1112,29 +1427,87 @@ with brief_tab:
                 except Exception as exc:
                     st.error(f"Brief generation failed with {provider_name}. Details: {exc}")
 
-if (
-    st.session_state.get("main_tabs", "Search & Chat / Conversations")
-    == "Search & Chat / Conversations"
-    and journal_chat is not None
-    and selected_conversation is not None
-    and model_ready
-):
-    question = st.chat_input("Ask a question about your journal")
-    if question:
-        try:
-            conversation_store.append_message(
-                active_conversation_id,
-                "user",
-                question,
+for section_name, slot in section_slots.items():
+    if section_name != selected_section:
+        slot.empty()
+
+if selected_section == "Search & Chat / Conversations":
+    pending_journal_entry = st.session_state.get("pending_journal_entry")
+    if (
+        pending_journal_entry
+        and pending_journal_entry.get("status") == "classifying"
+    ):
+        _poll_pending_journal_classification()
+    elif (
+        pending_journal_entry
+        or st.session_state.get("journal_detection_notice")
+        or st.session_state.get("journal_entry_saved_notice")
+        or st.session_state.get("journal_index_refresh_error")
+        or st.session_state.get("journal_index_refresh_notice")
+    ):
+        _render_pending_journal_entry(
+            selected_journal_id,
+            active_conversation_id,
+            selected_journal["name"],
+            llm_fn,
+        )
+
+    if journal_chat is not None and selected_conversation is not None and model_ready:
+        question = st.chat_input("Ask a question about your journal")
+        if question:
+            submission_date = date.today()
+            pending_at_submission = bool(
+                st.session_state.get("pending_journal_entry")
             )
-            with st.spinner("Searching and preparing an answer..."):
-                answer, sources = journal_chat.ask(question.strip())
-            conversation_store.append_message(
-                active_conversation_id,
-                "assistant",
-                answer,
-                source_ids=sources,
-            )
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Chat request failed with {provider_name}. Details: {exc}")
+            try:
+                conversation_store.append_message(
+                    active_conversation_id,
+                    "user",
+                    question,
+                )
+                with st.spinner("Searching and preparing an answer..."):
+                    answer, sources = journal_chat.ask(question.strip())
+                conversation_store.append_message(
+                    active_conversation_id,
+                    "assistant",
+                    answer,
+                    source_ids=sources,
+                )
+            except Exception as exc:
+                st.error(f"Chat request failed with {provider_name}. Details: {exc}")
+                if pending_at_submission:
+                    st.info(
+                        "Journal-entry detection was skipped because an earlier "
+                        "check or proposal is still pending. Your message remains "
+                        "saved in the conversation."
+                    )
+            else:
+                if st.session_state.get("pending_journal_entry"):
+                    st.session_state["journal_detection_notice"] = (
+                        "This new message was saved and answered. Journal-entry "
+                        "detection was skipped because an earlier check or proposal "
+                        "is still pending."
+                    )
+                else:
+                    try:
+                        if chat.might_be_personal_health_experience(question):
+                            future = chat.submit_personal_health_classification(
+                                question,
+                                llm_fn,
+                            )
+                            st.session_state["pending_journal_entry"] = {
+                                "status": "classifying",
+                                "future": future,
+                                "token": uuid.uuid4().hex,
+                                "original_text": question,
+                                "journal_id": selected_journal_id,
+                                "journal_name": selected_journal["name"],
+                                "conversation_id": active_conversation_id,
+                                "submission_date": submission_date,
+                            }
+                    except Exception:
+                        st.session_state["journal_detection_notice"] = (
+                            "Journal-entry detection was unavailable. Your chat "
+                            "response is unaffected, and nothing was saved."
+                        )
+                st.rerun()
