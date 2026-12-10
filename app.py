@@ -37,7 +37,7 @@ def clear_derived_state():
     st.session_state.pop("resume_snapshot_id", None)
 
 
-def _search_documents(entries):
+def _search_documents(entries, journal_id):
     entry_docs = [
         {
             "id": row.id,
@@ -48,6 +48,48 @@ def _search_documents(entries):
         for row in entries.itertuples()
     ]
     library_docs = library.load_library(config.DATA / "library")
+    journal_documents = journal_db.load_research_documents(journal_id)
+    library_docs.extend(library.load_uploaded_documents(journal_documents))
+    for record in journal_db.list_medical_records(journal_id):
+        record_fields = (
+            ("Test name", record["test_name"]),
+            ("Date", record["date"]),
+            ("Result / value", record["result"]),
+            ("Unit", record["unit"]),
+            ("Reference range", record["reference_range"]),
+            ("Notes", record["notes"]),
+            ("Provider/report source", record["source"]),
+            ("Reason", record["reason"]),
+            ("Findings", record["findings"]),
+            ("Plan / recommendation", record["plan_or_recommendation"]),
+            ("Limitations / uncertainty", record["limitations_or_uncertainty"]),
+        )
+        lines = [
+            f"{label}: {value}"
+            for label, value in record_fields
+            if value
+        ]
+        if record["original_filename"]:
+            lines.append(f"Imported file: {record['original_filename']}")
+            lines.append(f"Imported row: {record['source_row']}")
+        lines.extend(
+            f"{label}: {value}"
+            for label, value in record["additional_fields"].items()
+            if value
+        )
+        library_docs.append(
+            {
+                "id": f"M{record['record_id']}",
+                "text": "\n".join(lines),
+                "date": record["date"],
+                "source": (
+                    f"medical_record:{record['original_filename']}"
+                    f"#row{record['source_row']}"
+                    if record["record_origin"] == "imported"
+                    else "medical_record:manual"
+                ),
+            }
+        )
     return entry_docs, library_docs
 
 
@@ -60,10 +102,15 @@ def _build_search_components(docs, journal_id, llm_fn):
     return retriever, chat.JournalChat(retriever, llm_fn=llm_fn)
 
 
+def _timeline_fingerprint(timeline_df):
+    row_hashes = pd.util.hash_pandas_object(timeline_df, index=True).values
+    return hashlib.sha256(row_hashes.tobytes()).hexdigest()
+
+
 def _install_search_index(entries, journal_id, llm_fn):
     st.session_state.entries = entries
     st.session_state.loaded_journal_id = journal_id
-    entry_docs, library_docs = _search_documents(entries)
+    entry_docs, library_docs = _search_documents(entries, journal_id)
     retriever, journal_chat = _build_search_components(
         entry_docs + library_docs,
         journal_id,
@@ -90,6 +137,8 @@ _NAVIGATION_WIDGET_KEYS = {
 _NAVIGATION_WIDGET_PREFIXES = (
     "external_privacy_ack_",
     "journal_entry_date_",
+    "appointment_brief_start_",
+    "appointment_brief_end_",
 )
 
 
@@ -130,16 +179,26 @@ def _poll_pending_journal_classification():
                 classification.get("date_phrase") is not None
                 and not isinstance(classification.get("date_phrase"), str)
             )
+            or (
+                classification.get("entry_text") is not None
+                and not isinstance(classification.get("entry_text"), str)
+            )
         ):
             raise ValueError("The classifier returned an invalid result.")
         if not classification["is_personal_health_report"]:
             st.session_state.pop("pending_journal_entry", None)
             st.rerun()
             return
+        entry_text = classification.get("entry_text")
+        if (
+            not isinstance(entry_text, str)
+            or entry_text not in pending["candidate_user_texts"]
+        ):
+            raise ValueError("The classifier returned ungrounded entry text.")
         date_phrase = classification.get("date_phrase")
         entry_date = chat.resolve_entry_date(
             date_phrase,
-            pending["original_text"],
+            entry_text,
             pending["submission_date"],
         )
     except Exception:
@@ -151,7 +210,10 @@ def _poll_pending_journal_classification():
         st.rerun()
         return
 
-    pending["date_phrase"] = date_phrase
+    pending["original_text"] = entry_text
+    pending["date_phrase"] = (
+        date_phrase if date_phrase and date_phrase in entry_text else None
+    )
     pending["entry_date"] = entry_date
     pending["status"] = "proposal"
     st.session_state.pending_journal_entry = pending
@@ -209,7 +271,7 @@ def _render_pending_journal_entry(
                     st.session_state.pop("journal_index_refresh_error", None)
                     st.session_state["journal_index_refresh_notice"] = (
                         f"Search index refreshed: {entry_count} journal entries "
-                        f"and {library_count} research passages."
+                        f"and {library_count} research and medical-record passages."
                     )
                     st.rerun()
 
@@ -301,7 +363,7 @@ def _render_pending_journal_entry(
                 st.session_state["journal_entry_saved_notice"] = (
                     f"Journal entry {saved_entry['entry_id']} was saved. "
                     f"Search index refreshed with {entry_count} journal entries "
-                    f"and {library_count} research passages."
+                    f"and {library_count} research and medical-record passages."
                 )
             except Exception as exc:
                 st.session_state.retriever = None
@@ -516,13 +578,183 @@ except Exception as exc:
     st.error(f"Could not load local journals. Details: {exc}")
     st.stop()
 
+journal_ids = [journal["journal_id"] for journal in journals]
+journal_by_id = {journal["journal_id"]: journal for journal in journals}
+sample_journal_id = next(
+    (
+        journal["journal_id"]
+        for journal in journals
+        if journal["name"] == "Sample data"
+    ),
+    None,
+)
+journal_picker_options = [
+    journal_id for journal_id in journal_ids
+    if journal_id != sample_journal_id
+]
+selected_journal_id = st.session_state.get("active_journal_id")
+if selected_journal_id not in journal_ids:
+    selected_journal_id = journal_db.get_setting("active_journal_id")
+if selected_journal_id not in journal_ids:
+    selected_journal_id = next(
+        (
+            journal["journal_id"]
+            for journal in journals
+            if journal["name"] != "Sample data"
+        ),
+        journal_ids[0],
+    )
+if st.session_state.get("journal_selector") in journal_picker_options:
+    selected_journal_id = st.session_state["journal_selector"]
+elif selected_journal_id == sample_journal_id:
+    st.session_state["journal_selector"] = None
+elif st.session_state.get("journal_selector") not in journal_picker_options:
+    st.session_state["journal_selector"] = selected_journal_id
+st.session_state.active_journal_id = selected_journal_id
+
+
+def _create_journal_from_picker():
+    journal_name = st.session_state.get("new_journal_name", "").strip()
+    if not journal_name:
+        return
+    try:
+        new_journal = journal_db.create_journal(journal_name)
+    except Exception as exc:
+        st.session_state["journal_action_notice"] = (
+            "error",
+            f"Could not create a journal. Details: {exc}",
+        )
+        return
+
+    new_journal_id = new_journal["journal_id"]
+    st.session_state.active_journal_id = new_journal_id
+    st.session_state["journal_selector"] = new_journal_id
+    st.session_state["new_journal_name"] = ""
+    st.session_state["journal_action_notice"] = (
+        "success",
+        f"Created journal '{journal_name}'.",
+    )
+
+
+def _open_sample_journal():
+    try:
+        sample_journal = next(
+            (
+                journal
+                for journal in journal_db.list_journals()
+                if journal["name"] == "Sample data"
+            ),
+            None,
+        )
+        if sample_journal is None:
+            sample_journal = journal_db.create_journal("Sample data")
+            journal_db.import_source(
+                sample_journal["journal_id"],
+                config.DATA / "sample_entries.csv",
+            )
+    except Exception as exc:
+        st.session_state["journal_action_notice"] = (
+            "error",
+            f"Could not open sample data. Details: {exc}",
+        )
+        return
+
+    sample_journal_id = sample_journal["journal_id"]
+    st.session_state.active_journal_id = sample_journal_id
+    st.session_state["journal_selector"] = sample_journal_id
+    st.session_state["journal_action_notice"] = (
+        "info",
+        "Sample data is now selected.",
+    )
+
+
+def _open_conversation_view():
+    st.session_state["main_navigation"] = "Search & Chat / Conversations"
+
+
+selector_col, create_col, sample_col, conversation_col = st.columns(
+    [5, 1.4, 1.5, 1.8],
+    vertical_alignment="bottom",
+)
+with selector_col:
+    journal_choice = st.selectbox(
+        "Select journal",
+        journal_picker_options,
+        index=None,
+        format_func=lambda value: journal_by_id[value]["name"],
+        placeholder=(
+            "Sample data is active"
+            if selected_journal_id == sample_journal_id
+            else "Select a journal"
+        ),
+        disabled=not journal_picker_options,
+        key="journal_selector",
+        on_change=_save_navigation_widget_state,
+    )
+    if journal_choice is not None:
+        selected_journal_id = journal_choice
+with create_col:
+    with st.popover("New journal", icon=":material/add:"):
+        new_journal_name = st.text_input(
+            "Journal name",
+            key="new_journal_name",
+        ).strip()
+        st.button(
+            "Create journal",
+            disabled=not new_journal_name,
+            key="create_journal",
+            on_click=_create_journal_from_picker,
+        )
+with sample_col:
+    st.button(
+        "Sample data",
+        type="tertiary",
+        key="open_sample_journal",
+        on_click=_open_sample_journal,
+    )
+with conversation_col:
+    st.button(
+        "Conversation",
+        icon=":material/chat:",
+        type="primary",
+        key="open_conversation_view",
+        on_click=_open_conversation_view,
+    )
+
+selected_journal = journal_by_id[selected_journal_id]
+st.session_state.active_journal_id = selected_journal_id
+if st.session_state.loaded_journal_id != selected_journal_id:
+    try:
+        loaded_entries = journal_db.load_entries(selected_journal_id)
+        clear_derived_state()
+        st.session_state.pop("active_conversation_id", None)
+        st.session_state.entries = loaded_entries
+        st.session_state.entries_source = selected_journal["name"]
+        st.session_state.loaded_journal_id = selected_journal_id
+    except Exception as exc:
+        st.error(f"Could not load the selected journal. Details: {exc}")
+        st.stop()
+if journal_db.get_setting("active_journal_id") != selected_journal_id:
+    journal_db.set_setting("active_journal_id", selected_journal_id)
+
+journal_action_notice = st.session_state.pop("journal_action_notice", None)
+if journal_action_notice:
+    level, message = journal_action_notice
+    if level == "success":
+        st.success(message)
+    elif level == "info":
+        st.info(message)
+    else:
+        st.error(message)
+
 navigation_items = [
     "Search & Chat / Conversations",
     "Timeline",
-    "Appointment Brief",
     "Journal",
     "Settings",
 ]
+if st.session_state.get("main_navigation") == "Appointment Brief":
+    st.session_state["main_navigation"] = "Timeline"
 selected_section = st.sidebar.radio(
     "Navigation",
     navigation_items,
@@ -688,7 +920,7 @@ with section_slots["Settings"].container():
             key=f"external_privacy_ack_{consent_target}",
         )
         llm_fn = llm.create_chat_fn(
-            "openai-compatible" if provider == "Google Gemini API" else provider_id,
+            provider_id,
             model=model,
             base_url=base_url,
             api_key=api_key,
@@ -724,80 +956,6 @@ with section_slots["Settings"].container():
 section_slots["Journal"] = st.empty()
 with section_slots["Journal"].container():
     st.subheader("Journal")
-    if "journal_picker_generation" not in st.session_state:
-        st.session_state.journal_picker_generation = 0
-    new_journal_name = st.text_input("New journal name", key="new_journal_name").strip()
-    if st.button(
-        "Create journal",
-        disabled=not new_journal_name,
-        key="create_journal",
-    ):
-        try:
-            new_journal = journal_db.create_journal(new_journal_name)
-            st.session_state.active_journal_id = new_journal["journal_id"]
-            st.session_state.journal_picker_generation += 1
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Could not create a journal. Details: {exc}")
-
-    journal_ids = [journal["journal_id"] for journal in journals]
-    journal_by_id = {journal["journal_id"]: journal for journal in journals}
-    picker_key = f"journal_picker_{st.session_state.journal_picker_generation}"
-    selected_journal_id = st.session_state.get("active_journal_id")
-    if selected_journal_id is None:
-        selected_journal_id = journal_db.get_setting("active_journal_id")
-    if selected_journal_id not in journal_ids:
-        selected_journal_id = journal_ids[0]
-    if st.session_state.get(picker_key) not in journal_ids:
-        st.session_state[picker_key] = selected_journal_id
-    selected_journal_id = st.selectbox(
-        "Select journal",
-        journal_ids,
-        format_func=lambda value: journal_by_id[value]["name"],
-        key=picker_key,
-    )
-    selected_journal = journal_by_id[selected_journal_id]
-    if st.session_state.loaded_journal_id != selected_journal_id:
-        try:
-            loaded_entries = journal_db.load_entries(selected_journal_id)
-            clear_derived_state()
-            st.session_state.pop("active_conversation_id", None)
-            st.session_state.entries = loaded_entries
-            st.session_state.entries_source = selected_journal["name"]
-            st.session_state.loaded_journal_id = selected_journal_id
-        except Exception as exc:
-            st.error(f"Could not load the selected journal. Details: {exc}")
-            st.stop()
-    st.session_state.active_journal_id = selected_journal_id
-    if journal_db.get_setting("active_journal_id") != selected_journal_id:
-        journal_db.set_setting("active_journal_id", selected_journal_id)
-
-    st.subheader("Journal source")
-    with st.container(border=True):
-        st.markdown("**Sample data**")
-        st.caption("Bundled synthetic sample entries for trying the app.")
-        if st.button("Open sample data", key="open_sample_journal"):
-            try:
-                sample_journals = [
-                    item for item in journals if item["name"] == "Sample data"
-                ]
-                if sample_journals:
-                    sample_journal = sample_journals[0]
-                else:
-                    sample_journal = journal_db.create_journal("Sample data")
-                    journal_db.import_source(
-                        sample_journal["journal_id"],
-                        config.DATA / "sample_entries.csv",
-                    )
-                journal_db.set_setting(
-                    "active_journal_id", sample_journal["journal_id"]
-                )
-                st.session_state.active_journal_id = sample_journal["journal_id"]
-                st.session_state.journal_picker_generation += 1
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not open sample data. Details: {exc}")
-
     with st.container(border=True):
         uploaded_file = st.file_uploader(
             "Upload CSV, JSON, or JSONL",
@@ -836,13 +994,320 @@ with section_slots["Journal"].container():
             except Exception as exc:
                 st.error(f"Could not import the TXT folder. Details: {exc}")
 
+    with st.container(border=True):
+        st.subheader("Structured medical records")
+        medical_record_notice_key = (
+            f"medical_record_notice_{selected_journal_id}"
+        )
+        medical_record_notice = st.session_state.pop(
+            medical_record_notice_key, None
+        )
+        if medical_record_notice:
+            st.success(medical_record_notice)
+        st.caption(
+            "Import appointments, examinations, and test results as separate "
+            "structured records, not journal entries."
+        )
+        medical_records_file = st.file_uploader(
+            "Upload medical-record CSV",
+            type=["csv"],
+            key=f"medical_records_upload_{selected_journal_id}",
+        )
+        if st.button(
+            "Import medical records",
+            disabled=medical_records_file is None,
+            key=f"import_medical_records_{selected_journal_id}",
+        ):
+            try:
+                result = journal_db.import_medical_records(
+                    selected_journal_id,
+                    medical_records_file,
+                    original_filename=medical_records_file.name,
+                )
+                status = result["status"]
+                if status == "imported":
+                    st.success(
+                        f"Imported {result['record_count']} medical records from "
+                        f"{result['original_filename']} into "
+                        f"{selected_journal['name']}."
+                    )
+                elif status == "already_imported":
+                    st.info(
+                        f"{result['original_filename']} was already imported; "
+                        f"{result['record_count']} medical records were left unchanged."
+                    )
+                elif status == "identical_content":
+                    st.info(
+                        f"This file has the same content as "
+                        f"{result['existing_filename']}; no duplicate medical "
+                        "records were added."
+                    )
+                elif status == "source_changed":
+                    st.warning(
+                        f"{result['original_filename']} has changed since it was "
+                        "imported. No records were added; use a different filename "
+                        "to keep both versions."
+                    )
+                else:
+                    st.error(
+                        "The medical-record source was not imported "
+                        f"(unexpected status: {status})."
+                    )
+            except Exception as exc:
+                st.error(f"Could not import medical records. Details: {exc}")
+
+        st.subheader("Add a lab result or test")
+        st.caption(
+            "For imaging and other diagnostic tests, leave numeric result fields "
+            "blank and describe the report or impression in notes."
+        )
+        with st.form(f"manual_medical_record_{selected_journal_id}"):
+            test_name = st.text_input(
+                "Test name",
+                key=f"medical_test_name_{selected_journal_id}",
+            )
+            test_date_key = f"medical_test_date_{selected_journal_id}"
+            if test_date_key not in st.session_state:
+                st.session_state[test_date_key] = date.today()
+            test_date = st.date_input(
+                "Test date",
+                key=test_date_key,
+            )
+            result_col, unit_col, range_col = st.columns(3)
+            result_value = result_col.text_input(
+                "Result / value (optional)",
+                key=f"medical_test_result_{selected_journal_id}",
+            )
+            result_unit = unit_col.text_input(
+                "Unit (optional)",
+                key=f"medical_test_unit_{selected_journal_id}",
+            )
+            reference_range = range_col.text_input(
+                "Reference range (optional)",
+                key=f"medical_test_range_{selected_journal_id}",
+            )
+            test_notes = st.text_area(
+                "Notes (optional)",
+                key=f"medical_test_notes_{selected_journal_id}",
+            )
+            add_test_record = st.form_submit_button("Add test record")
+        if add_test_record:
+            try:
+                journal_db.add_medical_test_record(
+                    selected_journal_id,
+                    test_date,
+                    test_name,
+                    result=result_value,
+                    unit=result_unit,
+                    reference_range=reference_range,
+                    notes=test_notes,
+                )
+            except Exception as exc:
+                st.error(f"Could not add the test record. Details: {exc}")
+            else:
+                st.success(f"Added {test_name.strip()} to this journal.")
+
+        try:
+            medical_records = journal_db.list_medical_records(selected_journal_id)
+        except Exception as exc:
+            st.error(f"Could not load medical records. Details: {exc}")
+        else:
+            imported_records = [
+                record
+                for record in medical_records
+                if record["record_origin"] == "imported"
+            ]
+            if imported_records:
+                medical_records_df = pd.DataFrame(imported_records)
+                display_columns = {
+                    "date": "Date",
+                    "source": "Source",
+                    "reason": "Reason",
+                    "findings": "Findings",
+                    "plan_or_recommendation": "Plan / recommendation",
+                    "limitations_or_uncertainty": "Limitations / uncertainty",
+                }
+                st.dataframe(
+                    medical_records_df[list(display_columns)].rename(
+                        columns=display_columns
+                    ),
+                    hide_index=True,
+                )
+                imported_filenames = sorted(
+                    {
+                        record["original_filename"]
+                        for record in imported_records
+                        if record["original_filename"]
+                    }
+                )
+                if imported_filenames:
+                    st.caption(
+                        "Imported from: " + ", ".join(imported_filenames)
+                    )
+            else:
+                st.caption("No structured medical records have been imported.")
+
+            manual_records = [
+                record
+                for record in medical_records
+                if record["record_origin"] == "manual"
+            ]
+            if manual_records:
+                st.markdown("**Manually entered lab results and tests**")
+                for record in manual_records:
+                    with st.container(border=True):
+                        st.text(f"{record['test_name']} · {record['date']}")
+                        if record["result"]:
+                            value = record["result"]
+                            if record["unit"]:
+                                value += f" {record['unit']}"
+                            st.text(f"Result / value: {value}")
+                        if record["reference_range"]:
+                            st.text(
+                                f"Reference range: {record['reference_range']}"
+                            )
+                        if record["notes"]:
+                            st.text(f"Notes: {record['notes']}")
+
+            if medical_records:
+                record_labels = {
+                    record["record_id"]: (
+                        f"{record['date']} · "
+                        f"{record['test_name'] or record['reason'] or record['source'] or 'Medical record'}"
+                    )
+                    for record in medical_records
+                }
+                with st.expander("Manage medical records"):
+                    record_to_remove = st.selectbox(
+                        "Record to remove",
+                        list(record_labels),
+                        format_func=record_labels.__getitem__,
+                        key=f"medical_record_to_remove_{selected_journal_id}",
+                    )
+                    if st.button(
+                        "Remove selected record",
+                        key=f"remove_medical_record_{selected_journal_id}",
+                    ):
+                        try:
+                            removed = journal_db.remove_medical_record(
+                                selected_journal_id,
+                                record_to_remove,
+                            )
+                        except Exception as exc:
+                            st.error(f"Could not remove the medical record. Details: {exc}")
+                        else:
+                            if removed:
+                                st.session_state[medical_record_notice_key] = (
+                                    "Medical record removed."
+                                )
+                                st.rerun()
+                            else:
+                                st.info(
+                                    "That record is no longer in this journal."
+                                )
+
+    with st.container(border=True):
+        st.subheader("Research materials")
+        removal_notice_key = (
+            f"research_material_notice_{selected_journal_id}"
+        )
+        removal_notice = st.session_state.pop(removal_notice_key, None)
+        if removal_notice:
+            st.success(removal_notice)
+        st.caption(
+            "Upload reference documents for this journal. PDF, TXT, and Markdown "
+            "files are stored separately from journal entries."
+        )
+        research_file = st.file_uploader(
+            "Upload research material",
+            type=["pdf", "txt", "md"],
+            key=f"research_material_upload_{selected_journal_id}",
+        )
+        if st.button(
+            "Add research material",
+            disabled=research_file is None,
+            key=f"add_research_material_{selected_journal_id}",
+        ):
+            try:
+                result = journal_db.add_research_document(
+                    selected_journal_id,
+                    research_file,
+                    original_filename=research_file.name,
+                )
+                if result["status"] == "uploaded":
+                    st.success(
+                        f"Added {result['original_filename']} to "
+                        f"{selected_journal['name']}."
+                    )
+                elif result["status"] == "already_exists":
+                    st.info(
+                        f"{result['original_filename']} is already stored for "
+                        f"{selected_journal['name']}; no duplicate was added."
+                    )
+                else:
+                    st.error(
+                        "The research material was not added "
+                        f"(unexpected status: {result['status']})."
+                    )
+            except Exception as exc:
+                st.error(f"Could not add research material. Details: {exc}")
+
+        try:
+            research_documents = journal_db.list_research_documents(
+                selected_journal_id
+            )
+        except Exception as exc:
+            st.error(f"Could not load research materials. Details: {exc}")
+        else:
+            if research_documents:
+                for document in research_documents:
+                    with st.container(horizontal=True, vertical_alignment="center"):
+                        st.write(
+                            f"{document['original_filename']} · "
+                            f"{document['file_format'].upper()} · "
+                            f"uploaded {document['uploaded_at']}"
+                        )
+                        if st.button(
+                            "Remove",
+                            key=(
+                                f"remove_research_material_"
+                                f"{document['document_id']}"
+                            ),
+                        ):
+                            try:
+                                removed = journal_db.remove_research_document(
+                                    selected_journal_id,
+                                    document["document_id"],
+                                )
+                            except Exception as exc:
+                                st.error(
+                                    "Could not remove research material. "
+                                    f"Details: {exc}"
+                                )
+                            else:
+                                if removed:
+                                    st.session_state[removal_notice_key] = (
+                                        f"Removed {document['original_filename']}."
+                                    )
+                                    st.rerun()
+                                else:
+                                    st.info(
+                                        "That research material is no longer "
+                                        "associated with this journal."
+                                    )
+            else:
+                st.caption("No research materials have been added to this journal.")
+
     st.caption(
         f"Selected journal: {selected_journal['name']} · "
         f"{selected_journal['entry_count']} entries · "
         f"{selected_journal['source_count']} sources"
     )
 
-    entry_docs, library_docs = _search_documents(st.session_state.entries)
+    entry_docs, library_docs = _search_documents(
+        st.session_state.entries,
+        selected_journal_id,
+    )
     all_docs = entry_docs + library_docs
     expected_index_path = retrieve.index_cache_path(
         all_docs,
@@ -901,7 +1366,7 @@ with section_slots["Journal"].container():
             ):
                 try:
                     with st.spinner(
-                        "Indexing this journal and the research library..."
+                        "Indexing this journal and its research and medical records..."
                     ):
                         (
                             st.session_state.retriever,
@@ -915,7 +1380,7 @@ with section_slots["Journal"].container():
                     cache_status = "ready"
                     st.success(
                         f"Indexed {len(entry_docs)} journal entries and "
-                        f"{len(library_docs)} research passages."
+                        f"{len(library_docs)} research and medical-record passages."
                     )
                 except Exception as exc:
                     st.error(f"Could not build the search index: {exc}")
@@ -1178,7 +1643,7 @@ with section_slots["Timeline"].container():
 
     timeline_df = st.session_state.timeline_df
     if timeline_df is None:
-        st.info("Load a saved timeline or extract events to view the timeline and enable the brief.")
+        st.info("Load a saved timeline or extract events to view the timeline.")
     elif timeline_df.empty:
         st.info("No events were extracted.")
     else:
@@ -1186,10 +1651,10 @@ with section_slots["Timeline"].container():
         metric_cols[0].metric("Journal entries", len(entries))
         metric_cols[1].metric("Extracted events", len(timeline_df))
         metric_cols[2].metric("Quotes found in entries", f"{timeline_df.quote_ok.mean():.0%}")
+        st.caption("Timeline events with dates, types, and source quotes.")
         st.dataframe(
             timeline_df,
             hide_index=True,
-            alt="Extracted journal events with dates, types, and source quotes",
         )
 
         symptoms = sorted(timeline_df.loc[timeline_df.event_type == "symptom", "name"].dropna().unique())
@@ -1203,11 +1668,92 @@ with section_slots["Timeline"].container():
             )
             st.image(
                 image_buffer.getvalue(),
-                caption="Timing only; association does not establish cause.",
-                alt="Symptom timing across the selected journal date range",
+                caption=(
+                    "Symptom timing across the selected journal date range. "
+                    "Timing only; association does not establish cause."
+                ),
             )
         except Exception as exc:
             st.error(f"Could not plot the timeline: {exc}")
+
+    with st.expander("Prepare an appointment brief"):
+        timeline_df = st.session_state.timeline_df
+        if timeline_df is None or timeline_df.empty:
+            st.info("Load a saved timeline or extract events before generating a brief.")
+        else:
+            date_values = pd.to_datetime(
+                timeline_df["date"], errors="coerce"
+            ).dropna()
+            min_date = date_values.min().date() if not date_values.empty else date.today()
+            max_date = date_values.max().date() if not date_values.empty else date.today()
+            start_key = f"appointment_brief_start_{selected_journal_id}"
+            end_key = f"appointment_brief_end_{selected_journal_id}"
+            if start_key not in st.session_state:
+                st.session_state[start_key] = min_date
+            if end_key not in st.session_state:
+                st.session_state[end_key] = max_date
+            first_col, last_col = st.columns(2)
+            start_date = first_col.date_input("From", key=start_key)
+            end_date = last_col.date_input("To", key=end_key)
+            if st.button(
+                "Generate brief",
+                disabled=not model_ready,
+                key=f"generate_appointment_brief_{selected_journal_id}",
+            ):
+                if start_date > end_date:
+                    st.error("The start date must be on or before the end date.")
+                else:
+                    try:
+                        with st.spinner(f"Generating a brief with {provider_name}..."):
+                            brief_text, used_events = brief.make_brief(
+                                timeline_df,
+                                start=start_date,
+                                end=end_date,
+                                llm_fn=llm_fn,
+                            )
+                        check = brief.check_brief(
+                            brief_text,
+                            used_events.event_id,
+                        )
+                        brief_results = dict(
+                            st.session_state.get("appointment_brief_results", {})
+                        )
+                        brief_results[selected_journal_id] = {
+                            "timeline_fingerprint": _timeline_fingerprint(timeline_df),
+                            "text": brief_text,
+                            "check": check,
+                            "start_date": start_date.isoformat(),
+                            "end_date": end_date.isoformat(),
+                        }
+                        st.session_state["appointment_brief_results"] = brief_results
+                    except Exception as exc:
+                        st.error(
+                            f"Brief generation failed with {provider_name}. "
+                            f"Details: {exc}"
+                        )
+
+            brief_results = st.session_state.get("appointment_brief_results", {})
+            brief_result = brief_results.get(selected_journal_id)
+            if (
+                brief_result
+                and brief_result["timeline_fingerprint"]
+                == _timeline_fingerprint(timeline_df)
+            ):
+                st.caption(
+                    f"Generated for {brief_result['start_date']} through "
+                    f"{brief_result['end_date']}."
+                )
+                st.markdown(brief_result["text"])
+                check = brief_result["check"]
+                st.caption(
+                    f"Citation check: {check['cited_share']:.0%} of sentences cited; "
+                    f"unknown event IDs: {', '.join(check['unknown_ids']) or 'none'}."
+                )
+                if check["uncited"]:
+                    st.warning(
+                        "Some sentences have no citations: "
+                        + " | ".join(check["uncited"])
+                    )
 
 section_slots["Search & Chat / Conversations"] = st.empty()
 with section_slots["Search & Chat / Conversations"].container():
@@ -1394,39 +1940,6 @@ with section_slots["Search & Chat / Conversations"].container():
         else:
             st.info("Build the local search index in Journal to enable chat.")
 
-section_slots["Appointment Brief"] = st.empty()
-with section_slots["Appointment Brief"].container():
-    st.subheader("Prepare an appointment brief")
-    timeline_df = st.session_state.timeline_df
-    if timeline_df is None or timeline_df.empty:
-        st.info("Load a saved timeline or extract events first to create a brief.")
-    else:
-        date_values = pd.to_datetime(timeline_df["date"], errors="coerce").dropna()
-        min_date = date_values.min().date() if not date_values.empty else date.today()
-        max_date = date_values.max().date() if not date_values.empty else date.today()
-        first_col, last_col = st.columns(2)
-        start_date = first_col.date_input("From", value=min_date)
-        end_date = last_col.date_input("To", value=max_date)
-        if st.button("Generate brief", disabled=not model_ready):
-            if start_date > end_date:
-                st.error("The start date must be on or before the end date.")
-            else:
-                try:
-                    with st.spinner(f"Generating a brief with {provider_name}..."):
-                        brief_text, used_events = brief.make_brief(
-                            timeline_df, start=start_date, end=end_date, llm_fn=llm_fn
-                        )
-                    st.markdown(brief_text)
-                    check = brief.check_brief(brief_text, used_events.event_id)
-                    st.caption(
-                        f"Citation check: {check['cited_share']:.0%} of sentences cited; "
-                        f"unknown event IDs: {', '.join(check['unknown_ids']) or 'none'}."
-                    )
-                    if check["uncited"]:
-                        st.warning("Some sentences have no citations: " + " | ".join(check["uncited"]))
-                except Exception as exc:
-                    st.error(f"Brief generation failed with {provider_name}. Details: {exc}")
-
 for section_name, slot in section_slots.items():
     if section_name != selected_section:
         slot.empty()
@@ -1456,6 +1969,7 @@ if selected_section == "Search & Chat / Conversations":
         question = st.chat_input("Ask a question about your journal")
         if question:
             submission_date = date.today()
+            classification_history = selected_conversation["messages"][-8:]
             pending_at_submission = bool(
                 st.session_state.get("pending_journal_entry")
             )
@@ -1490,21 +2004,26 @@ if selected_section == "Search & Chat / Conversations":
                     )
                 else:
                     try:
-                        if chat.might_be_personal_health_experience(question):
-                            future = chat.submit_personal_health_classification(
-                                question,
-                                llm_fn,
-                            )
-                            st.session_state["pending_journal_entry"] = {
-                                "status": "classifying",
-                                "future": future,
-                                "token": uuid.uuid4().hex,
-                                "original_text": question,
-                                "journal_id": selected_journal_id,
-                                "journal_name": selected_journal["name"],
-                                "conversation_id": active_conversation_id,
-                                "submission_date": submission_date,
-                            }
+                        future = chat.submit_personal_health_classification(
+                            question,
+                            llm_fn,
+                            classification_history,
+                        )
+                        st.session_state["pending_journal_entry"] = {
+                            "status": "classifying",
+                            "future": future,
+                            "token": uuid.uuid4().hex,
+                            "original_text": question,
+                            "candidate_user_texts": [
+                                message["content"]
+                                for message in classification_history
+                                if message["role"] == "user"
+                            ] + [question],
+                            "journal_id": selected_journal_id,
+                            "journal_name": selected_journal["name"],
+                            "conversation_id": active_conversation_id,
+                            "submission_date": submission_date,
+                        }
                     except Exception:
                         st.session_state["journal_detection_notice"] = (
                             "Journal-entry detection was unavailable. Your chat "

@@ -3,25 +3,38 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import chat
+import retrieve
 
 
-def test_personal_health_prefilter_rejects_general_questions():
-    assert chat.might_be_personal_health_experience(
-        "I had a severe headache this morning."
+def test_chat_prompt_does_not_force_doctor_questions_for_completed_appointments():
+    assert "distinguish a completed appointment from a future one" in chat.SYSTEM
+    assert "offer to record it" in chat.SYSTEM
+    assert "Suggest questions to ask a doctor instead" not in chat.SYSTEM
+
+
+def test_classifier_accepts_a_completed_appointment_as_a_health_report():
+    message = "I had an appointment today with an endocrinologist."
+    result = chat.classify_personal_health_report(
+        message,
+        llm_fn=lambda messages, schema, timeout: json.dumps({
+            "is_personal_health_report": True,
+            "date_phrase": "today",
+            "entry_text": message,
+        }),
     )
-    assert chat.might_be_personal_health_experience(
-        "I've been sleeping badly this week."
-    )
-    assert not chat.might_be_personal_health_experience(
-        "Can headaches be caused by stress?"
-    )
-    assert not chat.might_be_personal_health_experience(
-        "What is the capital of France?"
-    )
+
+    assert result == {
+        "is_personal_health_report": True,
+        "date_phrase": "today",
+        "entry_text": message,
+    }
 
 
 def test_classifier_returns_only_personal_report_and_verbatim_date_phrase():
@@ -32,6 +45,7 @@ def test_classifier_returns_only_personal_report_and_verbatim_date_phrase():
         return json.dumps({
             "is_personal_health_report": True,
             "date_phrase": "this morning",
+            "entry_text": "I had a severe headache this morning.",
         })
 
     result = chat.classify_personal_health_report(
@@ -42,15 +56,61 @@ def test_classifier_returns_only_personal_report_and_verbatim_date_phrase():
     assert result == {
         "is_personal_health_report": True,
         "date_phrase": "this morning",
+        "entry_text": "I had a severe headache this morning.",
     }
-    assert calls[0][0][-1]["content"] == (
-        "I had a severe headache this morning."
-    )
+    assert json.loads(calls[0][0][-1]["content"]) == {
+        "recent_conversation": [],
+        "current_user_message": "I had a severe headache this morning.",
+    }
     assert calls[0][1]["required"] == [
         "is_personal_health_report",
         "date_phrase",
+        "entry_text",
     ]
     assert calls[0][2] > 0
+
+
+def test_classifier_uses_previous_health_report_for_entry_followup():
+    report = "I had a headache on 6 December 2026."
+    history = [
+        {"role": "user", "content": report},
+        {"role": "assistant", "content": "What happened during the headache?"},
+    ]
+    seen = []
+
+    def fake_llm(messages, schema, timeout):
+        seen.append(json.loads(messages[-1]["content"]))
+        return json.dumps({
+            "is_personal_health_report": True,
+            "date_phrase": "6 December 2026",
+            "entry_text": report,
+        })
+
+    result = chat.classify_personal_health_report(
+        "Make this as an entry.",
+        llm_fn=fake_llm,
+        conversation_history=history,
+    )
+
+    assert result == {
+        "is_personal_health_report": True,
+        "date_phrase": "6 December 2026",
+        "entry_text": report,
+    }
+    assert seen[0]["recent_conversation"] == history
+    assert seen[0]["current_user_message"] == "Make this as an entry."
+
+
+def test_classifier_rejects_entry_text_not_copied_from_user_messages():
+    with np.testing.assert_raises_regex(ValueError, "ungrounded entry text"):
+        chat.classify_personal_health_report(
+            "Make this an entry.",
+            llm_fn=lambda messages, schema, timeout: json.dumps({
+                "is_personal_health_report": True,
+                "date_phrase": None,
+                "entry_text": "I had a headache yesterday.",
+            }),
+        )
 
 
 def test_classifier_discards_a_date_phrase_not_present_in_original_message():
@@ -59,12 +119,14 @@ def test_classifier_discards_a_date_phrase_not_present_in_original_message():
         llm_fn=lambda messages, schema, timeout: json.dumps({
             "is_personal_health_report": True,
             "date_phrase": "yesterday",
+            "entry_text": "I had a headache.",
         }),
     )
 
     assert result == {
         "is_personal_health_report": True,
         "date_phrase": None,
+        "entry_text": "I had a headache.",
     }
 
 
@@ -74,6 +136,7 @@ def test_classifier_can_reject_a_hypothetical_report():
         llm_fn=lambda messages, schema, timeout: json.dumps({
             "is_personal_health_report": False,
             "date_phrase": None,
+            "entry_text": None,
         }),
     )
 
@@ -109,3 +172,427 @@ def test_missing_or_unresolved_date_uses_submission_date(monkeypatch):
         "I had a headache sometime.",
         anchor,
     ) == anchor
+
+
+def test_chat_direct_answer_does_not_retrieve():
+    class UnusedRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def search(self, *args, **kwargs):
+            raise AssertionError("search must not run for a direct-answer question")
+
+    def fake_llm(messages, **kwargs):
+        assert kwargs["tool_choice"] == "auto"
+        assert kwargs["tools"][0]["function"]["name"] == "search_journal"
+        return {"role": "assistant", "content": "A diary is a record of experiences."}
+
+    fake_llm.supports_native_tools = True
+    answer, source_ids = chat.JournalChat(
+        UnusedRetriever(),
+        llm_fn=fake_llm,
+    ).ask("What is a diary?")
+
+    assert answer == "A diary is a record of experiences."
+    assert source_ids == []
+
+
+def test_chat_requests_keyword_search_for_specific_journal_fact():
+    docs = [
+        {
+            "id": f"N00{index}",
+            "text": "I had a headache " + "headache " * (7 - index),
+            "date": f"2026-11-{index:02d}",
+            "created_at": f"2026-12-{index:02d}",
+            "source": "journal",
+        }
+        for index in range(1, 6)
+    ]
+    docs.append({
+        "id": "N066",
+        "text": "I had a headache once.",
+        "date": "2026-12-06",
+        "created_at": "2026-11-01",
+        "source": "journal",
+    })
+    docs.extend(
+        {
+            "id": f"N{index:03d}",
+            "text": f"An unrelated journal report number {index}.",
+            "date": f"2026-10-{index:02d}",
+            "source": "journal",
+        }
+        for index in range(10, 20)
+    )
+
+    def encode(texts):
+        return np.asarray(
+            [[1.0, 0.0] for _ in texts],
+            dtype=np.float32,
+        )
+
+    retriever = retrieve.Retriever(docs, encode_fn=encode)
+    question = "When did I have a headache last time?"
+    assert "N066" not in [
+        doc_id for doc_id, _, _ in retriever.search(question, "hybrid", 5)
+    ]
+
+    calls = []
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "provider_metadata": {"signature": "preserve-me"},
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "search_journal",
+                        "arguments": '{"query":"headache","method":"keyword","k":20}',
+                    },
+                }],
+            }
+        tool_message = messages[-1]
+        assert tool_message["role"] == "tool"
+        assert '"id": "N066"' in tool_message["content"]
+        assert messages[-2]["provider_metadata"] == {"signature": "preserve-me"}
+        return {
+            "role": "assistant",
+            "content": "Your latest headache was dated 2026-12-06 [N066].",
+        }
+
+    fake_llm.supports_native_tools = True
+
+    answer, source_ids = chat.JournalChat(
+        retriever,
+        llm_fn=fake_llm,
+    ).ask(question)
+
+    assert "2026-12-06 [N066]" in answer
+    assert "N066" in source_ids
+
+
+def test_search_journal_newest_preserves_keyword_matches_beyond_top_k():
+    docs = [
+        {
+            "id": f"N{index:03d}",
+            "text": "Headache report " + ("headache " * (70 - index)),
+            "date": f"2026-11-{index:02d}",
+            "source": "journal",
+        }
+        for index in range(1, 21)
+    ]
+    docs.append({
+        "id": "N066",
+        "text": "Headache after train journey.",
+        "date": "2026-12-06",
+        "source": "journal",
+    })
+
+    def encode(texts):
+        return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+    retriever = retrieve.Retriever(docs, encode_fn=encode)
+    journal_chat = chat.JournalChat(retriever)
+    result = journal_chat._execute_search({
+        "query": "headache",
+        "method": "hybrid",
+        "k": 5,
+        "sort": "newest",
+    })
+
+    assert result["source_ids"][0] == "N066"
+    assert result["results"][0]["event_date"] == "2026-12-06"
+    assert len(result["results"]) == 21
+    assert "N001" in result["source_ids"]
+
+
+def test_search_journal_date_bounds_filter_results():
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def search(self, query, method, k):
+            return [
+                (entry_id, 1.0, {
+                    "text": entry_id,
+                    "date": event_date,
+                    "source": "journal",
+                })
+                for entry_id, event_date in (
+                    ("N001", "2026-01-01"),
+                    ("N002", "2026-02-01"),
+                    ("N003", "2026-03-01"),
+                )
+            ]
+
+    result = chat.JournalChat(StubRetriever())._execute_search({
+        "query": "event",
+        "method": "keyword",
+        "k": 10,
+        "date_from": "2026-02-01",
+        "date_to": "2026-02-28",
+    })
+
+    assert result["source_ids"] == ["N002"]
+    assert result["results"][0]["event_date"] == "2026-02-01"
+
+
+def test_chat_preserves_followup_history_for_tool_decisions():
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def search(self, query, method, k):
+            return [("N066", 1.0, {
+                "text": "A headache was recorded.",
+                "date": "2026-12-06",
+                "source": "journal",
+            })]
+
+    def fake_llm(messages, **kwargs):
+        combined = "\n".join(
+            message["content"]
+            for message in messages
+            if isinstance(message.get("content"), str)
+        )
+        if "When did that happen?" not in combined:
+            raise AssertionError("follow-up context was not preserved")
+        if len([message for message in messages if message["role"] == "tool"]) == 0:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "search_journal",
+                        "arguments": '{"query":"the headache","method":"keyword","k":5}',
+                    },
+                }],
+            }
+        return {"role": "assistant", "content": "It happened on 2026-12-06 [N066]."}
+
+    fake_llm.supports_native_tools = True
+    journal_chat = chat.JournalChat(StubRetriever(), llm_fn=fake_llm)
+    journal_chat.history = [(
+        "What was the last symptom?",
+        "You had a headache [N066].",
+    )]
+
+    answer, source_ids = journal_chat.ask("When did that happen?")
+
+    assert "[N066]" in answer
+    assert source_ids == ["N066"]
+
+
+def test_chat_reports_unavailable_fact_after_empty_tool_result():
+    class EmptyRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def search(self, query, method, k):
+            return []
+
+    calls = []
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "search_journal",
+                        "arguments": '{"query":"unrecorded surgery","method":"hybrid","k":5}',
+                    },
+                }],
+            }
+        assert '"results": []' in messages[-1]["content"]
+        return {"role": "assistant", "content": "I can't find that in the journal."}
+
+    fake_llm.supports_native_tools = True
+    answer, source_ids = chat.JournalChat(
+        EmptyRetriever(),
+        llm_fn=fake_llm,
+    ).ask("Did I have surgery?")
+
+    assert answer == "I can't find that in the journal."
+    assert source_ids == []
+
+
+def test_chat_handles_malformed_tool_arguments():
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def search(self, query, method, k):
+            raise AssertionError("invalid arguments must not reach the retriever")
+
+    calls = []
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "search_journal",
+                        "arguments": '{"query":"","method":"other","k":3}',
+                    },
+                }],
+            }
+        assert '"error"' in messages[-1]["content"]
+        return {"role": "assistant", "content": "The search arguments were invalid."}
+
+    fake_llm.supports_native_tools = True
+    answer, source_ids = chat.JournalChat(
+        StubRetriever(),
+        llm_fn=fake_llm,
+    ).ask("Find something")
+
+    assert "invalid" in answer
+    assert source_ids == []
+
+
+@pytest.mark.parametrize("call_id", [None, "", "   ", 42])
+def test_chat_repairs_missing_or_malformed_tool_call_ids(call_id):
+    class EmptyRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def search(self, query, method, k):
+            return []
+
+    calls = []
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "search_journal",
+                        "arguments": '{"query":"headache","method":"keyword","k":5}',
+                    },
+                }],
+            }
+        assistant_tool_call = messages[-2]["tool_calls"][0]
+        tool_result = messages[-1]
+        assert assistant_tool_call["id"]
+        assert tool_result["tool_call_id"] == assistant_tool_call["id"]
+        return {"role": "assistant", "content": "No matching record was found."}
+
+    fake_llm.supports_native_tools = True
+    answer, source_ids = chat.JournalChat(
+        EmptyRetriever(),
+        llm_fn=fake_llm,
+    ).ask("When did I have a headache?")
+
+    assert answer == "No matching record was found."
+    assert source_ids == []
+
+
+def test_chat_stops_after_tool_iteration_limit():
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def search(self, query, method, k):
+            return []
+
+    calls = []
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": f"call-{len(calls)}",
+                "type": "function",
+                "function": {
+                    "name": "search_journal",
+                    "arguments": '{"query":"headache","method":"keyword","k":5}',
+                },
+            }],
+        }
+
+    fake_llm.supports_native_tools = True
+    answer, source_ids = chat.JournalChat(
+        StubRetriever(),
+        llm_fn=fake_llm,
+    ).ask("Keep searching")
+
+    assert len(calls) == chat.MAX_TOOL_ITERATIONS
+    assert "maximum number" in answer
+    assert source_ids == []
+
+
+def test_chat_text_only_provider_remains_text_only():
+    calls = []
+
+    class EmptyRetriever:
+        def __init__(self):
+            self.searches = []
+
+        def search(self, query, method, k):
+            self.searches.append((query, method, k))
+            return []
+
+    def fake_llm(messages):
+        calls.append(messages)
+        assert messages[-1]["content"].startswith("CONTEXT:")
+        return "This provider does not use tools."
+
+    retriever = EmptyRetriever()
+    answer, source_ids = chat.JournalChat(
+        retriever,
+        llm_fn=fake_llm,
+    ).ask("General question")
+
+    assert answer == "This provider does not use tools."
+    assert source_ids == []
+    assert len(calls) == 1
+    assert [search[1] for search in retriever.searches] == ["hybrid", "keyword"]
+
+
+def test_chat_uses_automatic_retrieval_for_providers_without_tool_support():
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+
+        def __init__(self):
+            self.searches = []
+
+        def search(self, query, method, k):
+            self.searches.append((query, method, k))
+            return [("N066", 1.0, {
+                "text": "Headache was recorded on 2026-12-06.",
+                "date": "2026-12-06",
+                "source": "journal",
+            })] if method == "keyword" else []
+
+    retriever = StubRetriever()
+    calls = []
+
+    def text_only_llm(messages):
+        calls.append(messages)
+        assert "[N066] (2026-12-06, journal)" in messages[-1]["content"]
+        return "The headache is recorded on 2026-12-06 [N066]."
+
+    answer, source_ids = chat.JournalChat(
+        retriever,
+        llm_fn=text_only_llm,
+    ).ask("When was my headache?")
+
+    assert answer.endswith("[N066].")
+    assert source_ids == ["N066"]
+    assert [search[1] for search in retriever.searches] == ["hybrid", "keyword"]
+    assert len(calls) == 1

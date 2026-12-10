@@ -1,10 +1,12 @@
 from concurrent.futures import Future
 from datetime import date
+from io import BytesIO
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import streamlit
 from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +50,22 @@ def _navigate_to(app, section):
     app.radio(key="main_navigation").set_value(section).run()
 
 
+class _UploadedCsv(BytesIO):
+    def __init__(self, filename, content):
+        super().__init__(content)
+        self.name = filename
+
+
+def _mock_file_uploads(monkeypatch):
+    uploads = {}
+    monkeypatch.setattr(
+        streamlit,
+        "file_uploader",
+        lambda label, **kwargs: uploads.get(kwargs.get("key")),
+    )
+    return uploads
+
+
 def test_app_seeds_sample_journal_once_and_restores_it_on_rerun(tmp_path, monkeypatch):
     _configure_app_paths(tmp_path, monkeypatch)
 
@@ -59,10 +77,10 @@ def test_app_seeds_sample_journal_once_and_restores_it_on_rerun(tmp_path, monkey
     assert navigation.options == [
         "Search & Chat / Conversations",
         "Timeline",
-        "Appointment Brief",
         "Journal",
         "Settings",
     ]
+    assert "Appointment Brief" not in navigation.options
     assert app.session_state["entries"]["text"].tolist() == [
         "Synthetic sample entry"
     ]
@@ -70,11 +88,177 @@ def test_app_seeds_sample_journal_once_and_restores_it_on_rerun(tmp_path, monkey
     store = journal_store.JournalStore()
     assert len(store.list_journals()) == 1
 
-    app.run()
+    legacy_app = AppTest.from_file(str(ROOT / "app.py"))
+    legacy_app.session_state["main_navigation"] = "Appointment Brief"
+    legacy_app.run()
 
-    assert not app.exception
+    assert not legacy_app.exception
+    assert legacy_app.radio(key="main_navigation").value == "Timeline"
     assert len(store.list_journals()) == 1
     assert len(store.load_entries(store.list_journals()[0]["journal_id"])) == 1
+
+
+def test_appointment_brief_uses_timeline_filters_citations_and_persists(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+    store.append_entry(first["journal_id"], "2026-01-01", "First entry")
+    store.append_entry(second["journal_id"], "2026-02-01", "Second entry")
+    citation_mode = {"value": "valid"}
+    llm_requests = []
+
+    def create_chat_fn(*args, **kwargs):
+        def fake_chat(messages):
+            event_prompt = messages[-1]["content"]
+            llm_requests.append(event_prompt)
+            event_id = next(
+                line[1:].split("]", 1)[0]
+                for line in event_prompt.splitlines()
+                if line.startswith("[")
+            )
+            citation = (
+                "Z999.1"
+                if citation_mode["value"] == "unknown"
+                else event_id
+            )
+            return (
+                f"Event {event_id} should be discussed at the appointment "
+                f"[{citation}]."
+            )
+
+        return fake_chat
+
+    monkeypatch.setattr(llm, "create_chat_fn", create_chat_fn)
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+
+    first_timeline = pd.DataFrame([
+        {
+            "event_id": "A001.1",
+            "entry_id": "first-entry-1",
+            "date": "2026-01-01",
+            "date_method": "entry_date",
+            "event_type": "symptom",
+            "name": "headache",
+            "details": "mild headache",
+            "severity": "mild",
+            "direction": "none",
+            "evidence_label": "journal entry",
+            "source_quote": "I had a mild headache.",
+            "quote_ok": True,
+            "prompt": "v1",
+        },
+        {
+            "event_id": "A002.1",
+            "entry_id": "first-entry-2",
+            "date": "2026-01-05",
+            "date_method": "entry_date",
+            "event_type": "symptom",
+            "name": "fatigue",
+            "details": "fatigue after lunch",
+            "severity": "moderate",
+            "direction": "worsening",
+            "evidence_label": "journal entry",
+            "source_quote": "I felt fatigued after lunch.",
+            "quote_ok": True,
+            "prompt": "v1",
+        },
+    ])
+    second_timeline = pd.DataFrame([
+        {
+            "event_id": "B001.1",
+            "entry_id": "second-entry-1",
+            "date": "2026-02-01",
+            "date_method": "entry_date",
+            "event_type": "symptom",
+            "name": "nausea",
+            "details": "brief nausea",
+            "severity": "mild",
+            "direction": "none",
+            "evidence_label": "journal entry",
+            "source_quote": "I had brief nausea.",
+            "quote_ok": True,
+            "prompt": "v1",
+        },
+    ])
+    app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+    app.session_state["timeline_df"] = first_timeline
+    app.session_state["active_archive_id"] = "first-archive"
+    app.run()
+    _navigate_to(app, "Timeline")
+
+    start_key = f"appointment_brief_start_{first['journal_id']}"
+    end_key = f"appointment_brief_end_{first['journal_id']}"
+    app.date_input(key=start_key).set_value(date(2026, 1, 5)).run()
+    app.date_input(key=end_key).set_value(date(2026, 1, 5)).run()
+    app.button(
+        key=f"generate_appointment_brief_{first['journal_id']}"
+    ).click().run()
+
+    first_brief = (
+        "Event A002.1 should be discussed at the appointment [A002.1]."
+    )
+    assert not app.exception
+    assert "Appointment Brief" not in app.radio(key="main_navigation").options
+    assert any(first_brief in item.value for item in app.markdown)
+    assert "A002.1" in llm_requests[-1]
+    assert "A001.1" not in llm_requests[-1]
+    assert any(
+        "Citation check: 100% of sentences cited; unknown event IDs: none."
+        in item.value
+        for item in app.caption
+    )
+
+    citation_mode["value"] = "unknown"
+    app.button(
+        key=f"generate_appointment_brief_{first['journal_id']}"
+    ).click().run()
+    first_invalid_brief = (
+        "Event A002.1 should be discussed at the appointment [Z999.1]."
+    )
+    assert not app.exception
+    assert any(first_invalid_brief in item.value for item in app.markdown)
+    assert any("unknown event IDs: Z999.1" in item.value for item in app.caption)
+
+    app.date_input(key=start_key).set_value(date(2026, 1, 1)).run()
+    _navigate_to(app, "Journal")
+    _navigate_to(app, "Timeline")
+    assert app.date_input(key=start_key).value == date(2026, 1, 1)
+    assert app.date_input(key=end_key).value == date(2026, 1, 5)
+    assert any(
+        "unknown event IDs: Z999.1" in item.value for item in app.caption
+    )
+
+    app.selectbox(key="journal_selector").select(second["journal_id"]).run()
+    assert app.session_state["timeline_df"] is None
+    assert not any(first_brief in item.value for item in app.markdown)
+
+    app.session_state["timeline_df"] = second_timeline
+    app.session_state["active_archive_id"] = "second-archive"
+    app.run()
+    assert not app.exception
+    assert not any(first_brief in item.value for item in app.markdown)
+    citation_mode["value"] = "valid"
+    app.button(
+        key=f"generate_appointment_brief_{second['journal_id']}"
+    ).click().run()
+    second_brief = (
+        "Event B001.1 should be discussed at the appointment [B001.1]."
+    )
+    assert not app.exception
+    assert any(second_brief in item.value for item in app.markdown)
+    assert "B001.1" in llm_requests[-1]
+    assert "A002.1" not in llm_requests[-1]
+
+    app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+    app.session_state["timeline_df"] = first_timeline
+    app.session_state["active_archive_id"] = "first-archive"
+    app.run()
+    assert not app.exception
+    assert any(first_invalid_brief in item.value for item in app.markdown)
+    assert any("unknown event IDs: Z999.1" in item.value for item in app.caption)
 
 
 def test_selecting_another_journal_loads_its_entries_and_clears_derived_state(
@@ -125,6 +309,477 @@ def test_selecting_another_journal_loads_its_entries_and_clears_derived_state(
     assert not restarted_app.exception
     assert restarted_app.session_state["active_journal_id"] == second["journal_id"]
     assert restarted_app.session_state["entries"]["text"].tolist() == ["Second entry"]
+
+
+def test_selected_journal_persists_across_all_navigation_sections(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    store = journal_store.JournalStore()
+    personal_journal = store.create_journal("Personal journal")
+    store.append_entry(
+        personal_journal["journal_id"],
+        "2026-03-01",
+        "Personal journal entry",
+    )
+    app.run()
+
+    app.selectbox(key="journal_selector").select(
+        personal_journal["journal_id"]
+    ).run()
+    navigation_sections = list(app.radio(key="main_navigation").options)
+
+    for section in navigation_sections:
+        _navigate_to(app, section)
+
+        assert not app.exception
+        assert app.session_state["active_journal_id"] == personal_journal[
+            "journal_id"
+        ]
+        assert (
+            app.selectbox(key="journal_selector").value
+            == personal_journal["journal_id"]
+        )
+        assert app.session_state["entries"]["text"].tolist() == [
+            "Personal journal entry"
+        ]
+
+
+def test_new_journal_popover_creates_and_selects_journal(tmp_path, monkeypatch):
+    _configure_app_paths(tmp_path, monkeypatch)
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+
+    app.text_input(key="new_journal_name").set_value("New journal").run()
+    app.button(key="create_journal").click().run()
+
+    created = next(
+        journal
+        for journal in journal_store.JournalStore().list_journals()
+        if journal["name"] == "New journal"
+    )
+    assert not app.exception
+    assert app.session_state["active_journal_id"] == created["journal_id"]
+    assert app.selectbox(key="journal_selector").value == created["journal_id"]
+    assert app.session_state["entries"].empty
+    assert any("Created journal 'New journal'." in item.value for item in app.success)
+
+
+def test_sample_data_button_explicitly_selects_sample_journal(tmp_path, monkeypatch):
+    _configure_app_paths(tmp_path, monkeypatch)
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    store = journal_store.JournalStore()
+    personal_journal = store.create_journal("Personal journal")
+    app.run()
+    app.selectbox(key="journal_selector").select(
+        personal_journal["journal_id"]
+    ).run()
+
+    app.button(key="open_sample_journal").click().run()
+
+    sample_journal = next(
+        journal for journal in store.list_journals()
+        if journal["name"] == "Sample data"
+    )
+    assert not app.exception
+    assert app.session_state["active_journal_id"] == sample_journal["journal_id"]
+    assert app.selectbox(key="journal_selector").value is None
+    assert sample_journal["journal_id"] not in app.selectbox(
+        key="journal_selector"
+    ).options
+    assert app.session_state["entries_source"] == "Sample data"
+
+
+def test_user_journal_is_default_when_sample_and_user_journals_exist(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    sample_journal = store.create_journal("Sample data")
+    store.import_source(
+        sample_journal["journal_id"],
+        config.DATA / "sample_entries.csv",
+    )
+    personal_journal = store.create_journal("Personal journal")
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+
+    assert not app.exception
+    assert app.session_state["active_journal_id"] == personal_journal["journal_id"]
+    assert app.selectbox(key="journal_selector").value == personal_journal["journal_id"]
+    assert sample_journal["journal_id"] not in app.selectbox(
+        key="journal_selector"
+    ).options
+
+
+def test_conversation_button_opens_conversations_for_selected_journal(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    store = journal_store.JournalStore()
+    personal_journal = store.create_journal("Personal journal")
+    app.run()
+    conversation = conversation_store.create_conversation(
+        personal_journal["journal_id"]
+    )
+    app.selectbox(key="journal_selector").select(
+        personal_journal["journal_id"]
+    ).run()
+    _navigate_to(app, "Journal")
+
+    app.button(key="open_conversation_view").click().run()
+
+    assert not app.exception
+    assert app.radio(key="main_navigation").value == (
+        "Search & Chat / Conversations"
+    )
+    assert app.session_state["active_journal_id"] == personal_journal["journal_id"]
+    assert app.session_state["active_conversation_id"] == conversation["id"]
+    assert any(
+        "Current journal: Personal journal" in item.value for item in app.caption
+    )
+
+
+def test_medical_record_upload_displays_only_the_selected_journal(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+    first_csv = (
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty\n"
+        b"2025-01-22,First clinic,First reason,First finding,First plan,First limit\n"
+    )
+    second_csv = (
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty\n"
+        b"2025-02-22,Second clinic,Second reason,Second finding,Second plan,"
+        b"Second limit\n"
+    )
+    uploads = _mock_file_uploads(monkeypatch)
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    _navigate_to(app, "Journal")
+    first_upload_key = f"medical_records_upload_{first['journal_id']}"
+    first_button_key = f"import_medical_records_{first['journal_id']}"
+    uploads[first_upload_key] = _UploadedCsv("first_records.csv", first_csv)
+    app.button(key=first_button_key).click().run()
+
+    assert not app.exception
+    assert any("Imported 1 medical records" in item.value for item in app.success)
+    first_table = app.dataframe[0].value
+    assert list(first_table.columns) == [
+        "Date",
+        "Source",
+        "Reason",
+        "Findings",
+        "Plan / recommendation",
+        "Limitations / uncertainty",
+    ]
+    assert first_table["Reason"].tolist() == ["First reason"]
+    assert first_table["Source"].tolist() == ["First clinic"]
+
+    selector = next(
+        widget for widget in app.selectbox if widget.label == "Select journal"
+    )
+    selector.select(second["journal_id"]).run()
+    assert not app.exception
+    assert not app.dataframe
+
+    second_upload_key = f"medical_records_upload_{second['journal_id']}"
+    second_button_key = f"import_medical_records_{second['journal_id']}"
+    uploads[second_upload_key] = _UploadedCsv("second_records.csv", second_csv)
+    app.button(key=second_button_key).click().run()
+
+    assert not app.exception
+    second_table = app.dataframe[0].value
+    assert second_table["Reason"].tolist() == ["Second reason"]
+
+    selector = next(
+        widget for widget in app.selectbox if widget.label == "Select journal"
+    )
+    app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+
+    assert not app.exception
+    assert app.dataframe[0].value["Reason"].tolist() == ["First reason"]
+
+
+def test_medical_record_upload_displays_duplicate_statuses(tmp_path, monkeypatch):
+    _configure_app_paths(tmp_path, monkeypatch)
+    uploads = _mock_file_uploads(monkeypatch)
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    _navigate_to(app, "Journal")
+    journal_id = app.session_state["active_journal_id"]
+    upload_key = f"medical_records_upload_{journal_id}"
+    button_key = f"import_medical_records_{journal_id}"
+    original = (
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty\n"
+        b"2025-01-22,Clinic,Reason,Finding,Plan,Limitations\n"
+    )
+
+    uploads[upload_key] = _UploadedCsv("records.csv", original)
+    app.button(key=button_key).click().run()
+    assert not app.exception
+    assert any("Imported 1 medical records" in item.value for item in app.success)
+
+    uploads[upload_key] = _UploadedCsv("records.csv", original)
+    app.button(key=button_key).click().run()
+    assert not app.exception
+    assert any("was already imported" in item.value for item in app.info)
+
+    uploads[upload_key] = _UploadedCsv("renamed.csv", original)
+    app.button(key=button_key).click().run()
+    assert not app.exception
+    assert any("same content as records.csv" in item.value for item in app.info)
+
+    changed = original.replace(b"Finding", b"Changed")
+    uploads[upload_key] = _UploadedCsv("records.csv", changed)
+    app.button(key=button_key).click().run()
+    assert not app.exception
+    assert any("has changed since it was imported" in item.value for item in app.warning)
+
+
+def test_manual_medical_test_record_can_be_created_viewed_and_removed(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    _navigate_to(app, "Journal")
+
+    app.text_input(key=f"medical_test_name_{first['journal_id']}").set_value(
+        "Hemoglobin"
+    )
+    app.date_input(key=f"medical_test_date_{first['journal_id']}").set_value(
+        date(2026, 3, 14)
+    )
+    app.text_input(key=f"medical_test_result_{first['journal_id']}").set_value(
+        "13.8"
+    )
+    app.text_input(key=f"medical_test_unit_{first['journal_id']}").set_value(
+        "g/dL"
+    )
+    app.text_input(key=f"medical_test_range_{first['journal_id']}").set_value(
+        "12.0-16.0"
+    )
+    app.text_area(key=f"medical_test_notes_{first['journal_id']}").set_value(
+        "Routine blood test."
+    )
+    next(
+        button
+        for button in app.button
+        if button.label == "Add test record"
+    ).click().run()
+
+    assert not app.exception
+    records = store.list_medical_records(first["journal_id"])
+    assert len(records) == 1
+    assert records[0]["test_name"] == "Hemoglobin"
+    assert records[0]["result"] == "13.8"
+    assert records[0]["unit"] == "g/dL"
+    assert records[0]["reference_range"] == "12.0-16.0"
+    assert records[0]["notes"] == "Routine blood test."
+    assert records[0]["record_origin"] == "manual"
+    assert any("Added Hemoglobin" in item.value for item in app.success)
+
+    app.selectbox(key="journal_selector").select(second["journal_id"]).run()
+    assert not app.exception
+    assert store.list_medical_records(second["journal_id"]) == []
+    assert not any("Hemoglobin" in item.value for item in app.get("text"))
+
+    app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+    app.selectbox(
+        key=f"medical_record_to_remove_{first['journal_id']}"
+    ).select(records[0]["record_id"])
+    app.button(key=f"remove_medical_record_{first['journal_id']}").click().run()
+
+    assert not app.exception
+    assert store.list_medical_records(first["journal_id"]) == []
+    assert any("Medical record removed." in item.value for item in app.success)
+
+
+def test_medical_records_are_included_only_for_the_selected_journal_retrieval(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+    first_manual = store.add_medical_test_record(
+        first["journal_id"],
+        "2026-03-14",
+        "Hemoglobin",
+        result="13.8",
+        unit="g/dL",
+        notes="First private lab note.",
+    )
+    store.import_medical_records(
+        first["journal_id"],
+        _UploadedCsv(
+            "first_results.csv",
+            b"date,source,reason,findings,plan_or_recommendation,"
+            b"limitations_or_uncertainty\n"
+            b"2026-03-15,First clinic,Ferritin test,First private finding,Review,",
+        ),
+    )
+    second_record = store.add_medical_test_record(
+        second["journal_id"],
+        "2026-04-02",
+        "Knee MRI",
+        notes="Second private imaging impression.",
+    )
+
+    retriever_calls = []
+
+    class CapturingRetriever:
+        def __init__(self, docs, cache_dir=None, journal_id=None):
+            self.docs = {document["id"]: document for document in docs}
+            self.emb = SimpleNamespace(
+                cache_path=retrieve.index_cache_path(
+                    docs,
+                    journal_id=journal_id,
+                    cache_dir=cache_dir,
+                )
+            )
+            retriever_calls.append(list(self.docs.values()))
+
+    monkeypatch.setattr(retrieve, "Retriever", CapturingRetriever)
+    monkeypatch.setattr(retrieve, "index_status", lambda *args, **kwargs: "missing")
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    _navigate_to(app, "Journal")
+    app.button(key="build_search_index").click().run()
+
+    assert not app.exception
+    first_context = [document["text"] for document in retriever_calls[-1]]
+    assert any("Hemoglobin" in text for text in first_context)
+    assert any("First private lab note." in text for text in first_context)
+    assert any("First private finding" in text for text in first_context)
+    assert any("first_results.csv" in text for text in first_context)
+    assert not any("Second private" in text for text in first_context)
+
+    app.selectbox(key="journal_selector").select(second["journal_id"]).run()
+    app.button(key="build_search_index").click().run()
+
+    assert not app.exception
+    second_context = [document["text"] for document in retriever_calls[-1]]
+    assert any("Knee MRI" in text for text in second_context)
+    assert any("Second private imaging impression." in text for text in second_context)
+    assert not any("First private" in text for text in second_context)
+    assert second_record["record_origin"] == "manual"
+    assert first_manual["record_origin"] == "manual"
+
+
+def test_research_material_upload_listing_removal_and_journal_isolation(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+    uploads = _mock_file_uploads(monkeypatch)
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    _navigate_to(app, "Journal")
+    first_upload_key = f"research_material_upload_{first['journal_id']}"
+    first_button_key = f"add_research_material_{first['journal_id']}"
+    uploads[first_upload_key] = _UploadedCsv(
+        "first_reference.md", b"# First private research material."
+    )
+    app.button(key=first_button_key).click().run()
+
+    assert not app.exception
+    assert any("Added first_reference.md" in item.value for item in app.success)
+    first_documents = store.list_research_documents(first["journal_id"])
+    assert len(first_documents) == 1
+    assert first_documents[0]["original_filename"] == "first_reference.md"
+    assert any(
+        "first_reference.md" in item.value
+        for item in app.markdown
+    )
+
+    selector = app.selectbox(key="journal_selector")
+    selector.select(second["journal_id"]).run()
+    assert not app.exception
+    assert store.list_research_documents(second["journal_id"]) == []
+    assert not any(
+        "first_reference.md" in item.value
+        for item in app.markdown
+    )
+
+    app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+    app.button(
+        key=f"remove_research_material_{first_documents[0]['document_id']}"
+    ).click().run()
+
+    assert not app.exception
+    assert store.list_research_documents(first["journal_id"]) == []
+    assert any("Removed first_reference.md" in item.value for item in app.success)
+    assert not any(
+        "first_reference.md" in item.value
+        for item in app.markdown
+    )
+
+
+def test_retrieval_receives_only_selected_journal_research_materials(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+    store.append_entry(first["journal_id"], "2026-01-01", "First private entry.")
+    store.append_entry(second["journal_id"], "2026-02-01", "Second private entry.")
+    store.add_research_document(
+        first["journal_id"],
+        _UploadedCsv("first.txt", b"First private research phrase."),
+    )
+    store.add_research_document(
+        second["journal_id"],
+        _UploadedCsv("second.txt", b"Second private research phrase."),
+    )
+
+    retriever_calls = []
+
+    class CapturingRetriever:
+        def __init__(self, docs, cache_dir=None, journal_id=None):
+            self.docs = {document["id"]: document for document in docs}
+            self.emb = SimpleNamespace(
+                cache_path=retrieve.index_cache_path(
+                    docs,
+                    journal_id=journal_id,
+                    cache_dir=cache_dir,
+                )
+            )
+            retriever_calls.append(list(self.docs.values()))
+
+    monkeypatch.setattr(retrieve, "Retriever", CapturingRetriever)
+    monkeypatch.setattr(retrieve, "index_status", lambda *args, **kwargs: "missing")
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    _navigate_to(app, "Journal")
+    app.button(key="build_search_index").click().run()
+
+    assert not app.exception
+    first_doc_texts = [document["text"] for document in retriever_calls[-1]]
+    assert any("First private entry." in text for text in first_doc_texts)
+    assert any("First private research phrase." in text for text in first_doc_texts)
+    assert not any("Second private" in text for text in first_doc_texts)
+
+    app.selectbox(key="journal_selector").select(second["journal_id"]).run()
+    app.button(key="build_search_index").click().run()
+
+    assert not app.exception
+    second_doc_texts = [document["text"] for document in retriever_calls[-1]]
+    assert any("Second private entry." in text for text in second_doc_texts)
+    assert any("Second private research phrase." in text for text in second_doc_texts)
+    assert not any("First private" in text for text in second_doc_texts)
 
 
 def test_gemini_settings_persist_custom_model_and_base_url_across_restart(
@@ -448,11 +1103,12 @@ def test_chat_response_is_preserved_when_classification_fails(
 ):
     future = Future()
     submitted = []
-    monkeypatch.setattr(chat, "might_be_personal_health_experience", lambda text: True)
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        lambda text, llm_fn: submitted.append(text) or future,
+        lambda text, llm_fn, conversation_history=None: (
+            submitted.append(text) or future
+        ),
     )
     app, _ = _chat_enabled_app(tmp_path, monkeypatch)
 
@@ -482,16 +1138,23 @@ def test_chat_response_is_preserved_when_classification_fails(
     )
 
 
-def test_ordinary_chat_does_not_schedule_journal_classification(
+def test_ordinary_chat_is_rejected_by_contextual_journal_classification(
     tmp_path, monkeypatch
 ):
-    def unexpected_classifier(*args, **kwargs):
-        raise AssertionError("ordinary messages must not be classified")
+    future = Future()
+    future.set_result({
+        "is_personal_health_report": False,
+        "date_phrase": None,
+        "entry_text": None,
+    })
+    submitted = []
 
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        unexpected_classifier,
+        lambda text, llm_fn, conversation_history=None: (
+            submitted.append(text) or future
+        ),
     )
     app, _ = _chat_enabled_app(tmp_path, monkeypatch)
 
@@ -503,7 +1166,103 @@ def test_ordinary_chat_does_not_schedule_journal_classification(
         question,
         "Synthetic answer",
     ]
+    assert submitted == [question]
     assert "pending_journal_entry" not in app.session_state
+
+
+def test_entry_followup_uses_prior_report_and_waits_for_confirmation(
+    tmp_path, monkeypatch
+):
+    report = "I had a headache on 6 December 2026."
+    first_result = Future()
+    first_result.set_result({
+        "is_personal_health_report": False,
+        "date_phrase": None,
+        "entry_text": None,
+    })
+    followup_result = Future()
+    followup_result.set_result({
+        "is_personal_health_report": True,
+        "date_phrase": "6 December 2026",
+        "entry_text": report,
+    })
+    results = [first_result, followup_result]
+    submitted = []
+
+    def submit(text, llm_fn, conversation_history=None):
+        submitted.append((text, conversation_history))
+        return results.pop(0)
+
+    monkeypatch.setattr(chat, "submit_personal_health_classification", submit)
+    app, _ = _chat_enabled_app(tmp_path, monkeypatch)
+
+    app.chat_input[0].set_value(report).run()
+    assert "pending_journal_entry" not in app.session_state
+
+    app.chat_input[0].set_value("Make this as an entry.").run()
+    pending = app.session_state["pending_journal_entry"]
+    conversation_id = pending["conversation_id"]
+    journal_id = pending["journal_id"]
+    store = journal_store.JournalStore()
+
+    assert pending["status"] == "proposal"
+    assert pending["original_text"] == report
+    assert submitted[1][0] == "Make this as an entry."
+    assert [message["content"] for message in submitted[1][1]] == [
+        report,
+        "Synthetic answer",
+    ]
+    assert store.load_entries(journal_id)["text"].tolist() == [
+        "Synthetic sample entry"
+    ]
+
+    date_key = f"journal_entry_date_{pending['token']}"
+    app.date_input(key=date_key).set_value(date(2026, 12, 6)).run()
+    assert store.load_entries(journal_id)["text"].tolist() == [
+        "Synthetic sample entry"
+    ]
+    app.button(key=f"save_journal_entry_{pending['token']}").click().run()
+
+    entries = store.load_entries(journal_id)
+    saved = entries[entries["text"] == report].iloc[0]
+    assert saved["date"] == date(2026, 12, 6)
+    assert app.session_state["active_conversation_id"] == conversation_id
+
+
+def test_retrospective_question_does_not_create_an_entry_proposal(
+    tmp_path, monkeypatch
+):
+    report = "I had a headache on 6 December 2026."
+    future = Future()
+    future.set_result({
+        "is_personal_health_report": False,
+        "date_phrase": None,
+        "entry_text": None,
+    })
+    submitted = []
+    monkeypatch.setattr(
+        chat,
+        "submit_personal_health_classification",
+        lambda text, llm_fn, conversation_history=None: (
+            submitted.append(text) or future
+        ),
+    )
+    app, _ = _chat_enabled_app(tmp_path, monkeypatch)
+
+    app.chat_input[0].set_value(report).run()
+    app.chat_input[0].set_value(
+        "When did I have a headache last time?"
+    ).run()
+
+    assert submitted == [
+        report,
+        "When did I have a headache last time?",
+    ]
+    assert "pending_journal_entry" not in app.session_state
+    journal_id = app.session_state["active_journal_id"]
+    assert journal_store.JournalStore().load_entries(journal_id)["text"].tolist() == [
+        "Synthetic sample entry"
+    ]
 
 
 def test_pending_proposal_is_not_overwritten_and_new_message_is_kept(
@@ -513,18 +1272,15 @@ def test_pending_proposal_is_not_overwritten_and_new_message_is_kept(
     future.set_result({
         "is_personal_health_report": True,
         "date_phrase": "this morning",
+        "entry_text": "I had a severe headache this morning.",
     })
     submitted = []
-    prefilter_calls = []
-    monkeypatch.setattr(
-        chat,
-        "might_be_personal_health_experience",
-        lambda text: prefilter_calls.append(text) or True,
-    )
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        lambda text, llm_fn: submitted.append(text) or future,
+        lambda text, llm_fn, conversation_history=None: (
+            submitted.append(text) or future
+        ),
     )
     app, _ = _chat_enabled_app(tmp_path, monkeypatch)
 
@@ -553,7 +1309,6 @@ def test_pending_proposal_is_not_overwritten_and_new_message_is_kept(
         "Synthetic answer",
     ]
     assert submitted == [first_text]
-    assert prefilter_calls == [first_text]
     assert app.session_state["pending_journal_entry"]["token"] == original_token
     assert any(
         "detection was skipped" in element.value
@@ -568,12 +1323,12 @@ def test_journal_entry_save_automatically_rebuilds_index_and_preserves_chat(
     future.set_result({
         "is_personal_health_report": True,
         "date_phrase": "this morning",
+        "entry_text": "I had a severe headache this morning.",
     })
-    monkeypatch.setattr(chat, "might_be_personal_health_experience", lambda text: True)
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        lambda text, llm_fn: future,
+        lambda text, llm_fn, conversation_history=None: future,
     )
     timeline_calls = []
     monkeypatch.setattr(
@@ -626,16 +1381,17 @@ def test_journal_entry_save_automatically_rebuilds_index_and_preserves_chat(
 def test_failed_automatic_index_refresh_keeps_save_and_allows_retry(
     tmp_path, monkeypatch
 ):
+    original_text = "I had a headache yesterday."
     future = Future()
     future.set_result({
         "is_personal_health_report": True,
         "date_phrase": None,
+        "entry_text": original_text,
     })
-    monkeypatch.setattr(chat, "might_be_personal_health_experience", lambda text: True)
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        lambda text, llm_fn: future,
+        lambda text, llm_fn, conversation_history=None: future,
     )
     app, _ = _chat_enabled_app(tmp_path, monkeypatch)
     build_attempts = []
@@ -657,7 +1413,6 @@ def test_failed_automatic_index_refresh_keeps_save_and_allows_retry(
             return []
 
     monkeypatch.setattr(retrieve, "Retriever", RetryRetriever)
-    original_text = "I had a headache yesterday."
     app.chat_input[0].set_value(original_text).run()
     pending = app.session_state["pending_journal_entry"]
     journal_id = pending["journal_id"]
@@ -698,12 +1453,12 @@ def test_cancelled_journal_entry_is_not_saved(tmp_path, monkeypatch):
     future.set_result({
         "is_personal_health_report": True,
         "date_phrase": None,
+        "entry_text": "I have been feeling nauseous.",
     })
-    monkeypatch.setattr(chat, "might_be_personal_health_experience", lambda text: True)
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        lambda text, llm_fn: future,
+        lambda text, llm_fn, conversation_history=None: future,
     )
     app, _ = _chat_enabled_app(tmp_path, monkeypatch)
 
@@ -729,6 +1484,7 @@ def test_context_change_blocks_pending_journal_entry_save(tmp_path, monkeypatch)
     future.set_result({
         "is_personal_health_report": True,
         "date_phrase": None,
+        "entry_text": "I had a headache.",
     })
     monkeypatch.setattr(retrieve, "index_status", lambda *args, **kwargs: "ready")
 
@@ -751,11 +1507,10 @@ def test_context_change_blocks_pending_journal_entry_save(tmp_path, monkeypatch)
         "ask",
         lambda self, question: ("Synthetic answer", []),
     )
-    monkeypatch.setattr(chat, "might_be_personal_health_experience", lambda text: True)
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        lambda text, llm_fn: future,
+        lambda text, llm_fn, conversation_history=None: future,
     )
     app = AppTest.from_file(str(ROOT / "app.py")).run()
     app.button(key="new_conversation").click().run()
@@ -788,6 +1543,7 @@ def test_conversation_change_blocks_pending_journal_entry_save(
     future.set_result({
         "is_personal_health_report": True,
         "date_phrase": None,
+        "entry_text": "I had a headache.",
     })
     monkeypatch.setattr(retrieve, "index_status", lambda *args, **kwargs: "ready")
 
@@ -810,11 +1566,10 @@ def test_conversation_change_blocks_pending_journal_entry_save(
         "ask",
         lambda self, question: ("Synthetic answer", []),
     )
-    monkeypatch.setattr(chat, "might_be_personal_health_experience", lambda text: True)
     monkeypatch.setattr(
         chat,
         "submit_personal_health_classification",
-        lambda text, llm_fn: future,
+        lambda text, llm_fn, conversation_history=None: future,
     )
     app = AppTest.from_file(str(ROOT / "app.py")).run()
     app.button(key="new_conversation").click().run()

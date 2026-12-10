@@ -293,3 +293,479 @@ def test_load_entries_keeps_existing_dataframe_contract(tmp_path):
         "source": "journal",
     }
     assert isinstance(entries, pd.DataFrame)
+
+
+def test_import_medical_records_preserves_fields_and_source_provenance(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Diary")
+    content = (
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty\n"
+        b'2025-01-22,Primary care,"Fatigue and headache",'
+        b'"CBC, ferritin, TSH","Review results","No formal diagnosis"\n'
+    )
+    upload = UploadedFile(content, "appointments_and_tests.csv")
+
+    result = store.import_medical_records(journal["journal_id"], upload)
+
+    assert result["status"] == "imported"
+    assert result["record_count"] == 1
+    records = store.list_medical_records(journal["journal_id"])
+    assert len(records) == 1
+    record = records[0]
+    assert {
+        column: record[column]
+        for column in (
+            "date",
+            "source",
+            "reason",
+            "findings",
+            "plan_or_recommendation",
+            "limitations_or_uncertainty",
+        )
+    } == {
+        "date": "2025-01-22",
+        "source": "Primary care",
+        "reason": "Fatigue and headache",
+        "findings": "CBC, ferritin, TSH",
+        "plan_or_recommendation": "Review results",
+        "limitations_or_uncertainty": "No formal diagnosis",
+    }
+    assert record["source_id"] == result["source_id"]
+    assert store.list_entries(journal["journal_id"]) == []
+    assert store.list_sources(journal["journal_id"])[0]["original_filename"] == (
+        "appointments_and_tests.csv"
+    )
+
+
+def test_import_medical_records_preserves_additional_columns(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Diary")
+    upload = UploadedFile(
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty,record_reference\n"
+        b"2025-01-22,Primary care,Review,Normal,Follow up,None,REF-001\n",
+        "records.csv",
+    )
+
+    store.import_medical_records(journal["journal_id"], upload)
+
+    assert store.list_medical_records(journal["journal_id"])[0][
+        "additional_fields"
+    ] == {"record_reference": "REF-001"}
+
+
+def test_medical_records_are_isolated_by_journal(tmp_path):
+    store = _store(tmp_path)
+    first = store.create_journal("First")
+    second = store.create_journal("Second")
+    content = (
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty\n"
+        b"2025-01-22,Primary care,Review,Finding,Plan,Limitations\n"
+    )
+
+    first_result = store.import_medical_records(
+        first["journal_id"], UploadedFile(content, "records.csv")
+    )
+    second_result = store.import_medical_records(
+        second["journal_id"], UploadedFile(content, "records.csv")
+    )
+
+    first_records = store.list_medical_records(first["journal_id"])
+    second_records = store.list_medical_records(second["journal_id"])
+    assert len(first_records) == len(second_records) == 1
+    assert first_records[0]["journal_id"] == first["journal_id"]
+    assert second_records[0]["journal_id"] == second["journal_id"]
+    assert first_result["source_id"] != second_result["source_id"]
+
+
+def test_medical_record_import_rejects_missing_columns_without_writes(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Diary")
+    upload = UploadedFile(
+        b"date,source,reason\n2025-01-22,Primary care,Review\n",
+        "incomplete.csv",
+    )
+
+    with pytest.raises(ValueError, match="Missing columns"):
+        store.import_medical_records(journal["journal_id"], upload)
+
+    assert store.list_medical_records(journal["journal_id"]) == []
+    assert store.list_sources(journal["journal_id"]) == []
+    assert store.list_entries(journal["journal_id"]) == []
+
+
+def test_medical_record_import_validates_dates_without_writes(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Diary")
+    upload = UploadedFile(
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty\n"
+        b"not-a-date,Primary care,Review,Finding,Plan,Limitations\n",
+        "invalid-date.csv",
+    )
+
+    with pytest.raises(ValueError, match="Invalid date"):
+        store.import_medical_records(journal["journal_id"], upload)
+
+    assert store.list_medical_records(journal["journal_id"]) == []
+    assert store.list_sources(journal["journal_id"]) == []
+
+
+def test_medical_record_import_uses_source_duplicate_conventions(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Diary")
+    original = (
+        b"date,source,reason,findings,plan_or_recommendation,"
+        b"limitations_or_uncertainty\n"
+        b"2025-01-22,Primary care,Review,Finding,Plan,Limitations\n"
+    )
+
+    first = store.import_medical_records(
+        journal["journal_id"], UploadedFile(original, "records.csv")
+    )
+    repeated = store.import_medical_records(
+        journal["journal_id"], UploadedFile(original, "records.csv")
+    )
+    changed = store.import_medical_records(
+        journal["journal_id"],
+        UploadedFile(
+            original.replace(b"Finding", b"Changed"),
+            "records.csv",
+        ),
+    )
+    renamed = store.import_medical_records(
+        journal["journal_id"], UploadedFile(original, "renamed.csv")
+    )
+
+    assert first["status"] == "imported"
+    assert repeated["status"] == "already_imported"
+    assert changed["status"] == "source_changed"
+    assert renamed["status"] == "identical_content"
+    assert repeated["source_id"] == first["source_id"]
+    assert len(store.list_sources(journal["journal_id"])) == 1
+    assert len(store.list_medical_records(journal["journal_id"])) == 1
+
+
+def test_existing_database_gets_medical_record_schema_without_losing_data(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Existing journal")
+    store.append_entry(journal["journal_id"], "2025-01-01", "Existing entry")
+    store.import_source(
+        journal["journal_id"],
+        UploadedFile(b"date,text\n2025-01-02,Imported entry\n", "entries.csv"),
+    )
+    with store._connection() as connection:
+        connection.execute("DROP TABLE medical_records")
+
+    migrated_store = journal_store.JournalStore(store.store_path)
+
+    assert migrated_store.get_journal(journal["journal_id"]) is not None
+    assert len(migrated_store.list_entries(journal["journal_id"])) == 2
+    assert len(migrated_store.list_sources(journal["journal_id"])) == 1
+    assert migrated_store.list_medical_records(journal["journal_id"]) == []
+    with migrated_store._connection() as connection:
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(medical_records)")
+        }
+    assert {
+        "date",
+        "source",
+        "reason",
+        "findings",
+        "plan_or_recommendation",
+        "limitations_or_uncertainty",
+    } <= columns
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_format"),
+    [
+        ("paper.pdf", "pdf"),
+        ("notes.txt", "txt"),
+        ("guide.MD", "md"),
+    ],
+)
+def test_research_documents_preserve_originals_and_metadata(
+    tmp_path, filename, expected_format
+):
+    store = _store(tmp_path)
+    journal = store.create_journal("Research journal")
+    content = b"Original research material."
+
+    result = store.add_research_document(
+        journal["journal_id"],
+        UploadedFile(content, filename),
+    )
+    metadata = store.list_research_documents(journal["journal_id"])
+    originals = store.load_research_documents(journal["journal_id"])
+
+    assert result["status"] == "uploaded"
+    assert result["journal_id"] == journal["journal_id"]
+    assert result["original_filename"] == filename
+    assert result["file_format"] == expected_format
+    assert len(metadata) == 1
+    assert metadata[0]["document_id"] == result["document_id"]
+    assert metadata[0]["uploaded_at"] == result["uploaded_at"]
+    assert originals[0]["content"] == content
+
+
+def test_research_document_duplicate_is_not_stored_twice(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Research journal")
+    content = b"Same original bytes."
+
+    first = store.add_research_document(
+        journal["journal_id"], UploadedFile(content, "reference.txt")
+    )
+    duplicate = store.add_research_document(
+        journal["journal_id"], UploadedFile(content, "renamed.md")
+    )
+
+    assert duplicate["status"] == "already_exists"
+    assert duplicate["document_id"] == first["document_id"]
+    assert duplicate["original_filename"] == "reference.txt"
+    assert len(store.list_research_documents(journal["journal_id"])) == 1
+
+
+def test_research_documents_are_isolated_and_removal_is_journal_scoped(tmp_path):
+    store = _store(tmp_path)
+    first = store.create_journal("First")
+    second = store.create_journal("Second")
+    first_doc = store.add_research_document(
+        first["journal_id"], UploadedFile(b"First private text.", "first.txt")
+    )
+    second_doc = store.add_research_document(
+        second["journal_id"], UploadedFile(b"Second private text.", "second.md")
+    )
+
+    assert [
+        item["document_id"]
+        for item in store.list_research_documents(first["journal_id"])
+    ] == [first_doc["document_id"]]
+    assert [
+        item["document_id"]
+        for item in store.list_research_documents(second["journal_id"])
+    ] == [second_doc["document_id"]]
+    assert store.remove_research_document(
+        second["journal_id"], first_doc["document_id"]
+    ) is False
+    assert store.remove_research_document(
+        first["journal_id"], first_doc["document_id"]
+    ) is True
+    assert store.list_research_documents(first["journal_id"]) == []
+    assert len(store.list_research_documents(second["journal_id"])) == 1
+
+
+def test_research_documents_reject_unsupported_and_empty_uploads(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Research journal")
+
+    with pytest.raises(ValueError, match="PDF, TXT, or Markdown"):
+        store.add_research_document(
+            journal["journal_id"], UploadedFile(b"data", "records.csv")
+        )
+    with pytest.raises(ValueError, match="must not be empty"):
+        store.add_research_document(
+            journal["journal_id"], UploadedFile(b"", "empty.txt")
+        )
+
+    assert store.list_research_documents(journal["journal_id"]) == []
+
+
+def test_existing_database_gets_research_document_schema_without_losing_data(
+    tmp_path,
+):
+    store = _store(tmp_path)
+    journal = store.create_journal("Existing journal")
+    store.append_entry(journal["journal_id"], "2025-01-01", "Existing entry")
+    with store._connection() as connection:
+        connection.execute("DROP TABLE research_documents")
+
+    migrated_store = journal_store.JournalStore(store.store_path)
+
+    assert migrated_store.load_entries(journal["journal_id"])["text"].tolist() == [
+        "Existing entry"
+    ]
+    assert migrated_store.list_research_documents(journal["journal_id"]) == []
+    with migrated_store._connection() as connection:
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(research_documents)")
+        }
+    assert {
+        "document_id",
+        "journal_id",
+        "original_filename",
+        "file_format",
+        "checksum",
+        "content",
+        "uploaded_at",
+    } <= columns
+
+
+def test_manual_medical_test_record_persists_all_lab_fields(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Lab journal")
+
+    created = store.add_medical_test_record(
+        journal["journal_id"],
+        "2026-03-14",
+        "Hemoglobin",
+        result="13.8",
+        unit="g/dL",
+        reference_range="12.0-16.0",
+        notes="Routine blood test.",
+    )
+    reopened_store = journal_store.JournalStore(store.store_path)
+    records = reopened_store.list_medical_records(journal["journal_id"])
+
+    assert created["record_origin"] == "manual"
+    assert len(records) == 1
+    assert {
+        key: records[0][key]
+        for key in (
+            "date",
+            "test_name",
+            "result",
+            "unit",
+            "reference_range",
+            "notes",
+            "source_id",
+            "source_row",
+            "original_filename",
+            "record_origin",
+        )
+    } == {
+        "date": "2026-03-14",
+        "test_name": "Hemoglobin",
+        "result": "13.8",
+        "unit": "g/dL",
+        "reference_range": "12.0-16.0",
+        "notes": "Routine blood test.",
+        "source_id": None,
+        "source_row": None,
+        "original_filename": None,
+        "record_origin": "manual",
+    }
+
+
+def test_manual_diagnostic_test_does_not_require_numeric_result(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Imaging journal")
+
+    record = store.add_medical_test_record(
+        journal["journal_id"],
+        date(2026, 4, 2),
+        "Knee MRI",
+        notes="Impression: mild joint effusion.",
+    )
+
+    assert record["result"] == ""
+    assert record["unit"] == ""
+    assert record["reference_range"] == ""
+    assert record["notes"] == "Impression: mild joint effusion."
+
+
+def test_medical_record_removal_is_scoped_to_journal(tmp_path):
+    store = _store(tmp_path)
+    first = store.create_journal("First")
+    second = store.create_journal("Second")
+    first_record = store.add_medical_test_record(
+        first["journal_id"], "2026-01-01", "First test", notes="First notes."
+    )
+    second_record = store.add_medical_test_record(
+        second["journal_id"], "2026-02-01", "Second test"
+    )
+
+    assert store.remove_medical_record(
+        second["journal_id"], first_record["record_id"]
+    ) is False
+    assert store.remove_medical_record(
+        first["journal_id"], first_record["record_id"]
+    ) is True
+    assert store.list_medical_records(first["journal_id"]) == []
+    assert [
+        record["record_id"]
+        for record in store.list_medical_records(second["journal_id"])
+    ] == [second_record["record_id"]]
+
+
+def test_existing_medical_records_migrate_for_manual_record_fields(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Existing journal")
+    imported = store.import_medical_records(
+        journal["journal_id"],
+        UploadedFile(
+            b"date,source,reason,findings,plan_or_recommendation,"
+            b"limitations_or_uncertainty\n"
+            b"2025-01-22,Clinic,Review,Finding,Plan,Limitations\n",
+            "records.csv",
+        ),
+    )
+    with store._connection() as connection:
+        old_record = connection.execute(
+            "SELECT * FROM medical_records WHERE source_id = ?",
+            (imported["source_id"],),
+        ).fetchone()
+        connection.execute("DROP TABLE medical_records")
+        connection.execute(
+            """
+            CREATE TABLE medical_records (
+                record_id TEXT PRIMARY KEY CHECK (length(record_id) > 0),
+                journal_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                source_row INTEGER NOT NULL CHECK (source_row > 0),
+                date TEXT NOT NULL CHECK (date(date) IS NOT NULL),
+                source TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                findings TEXT NOT NULL,
+                plan_or_recommendation TEXT NOT NULL,
+                limitations_or_uncertainty TEXT NOT NULL,
+                additional_fields_json TEXT NOT NULL DEFAULT '{}',
+                imported_at TEXT NOT NULL,
+                UNIQUE (source_id, source_row),
+                FOREIGN KEY (journal_id)
+                    REFERENCES journals(journal_id)
+                    ON UPDATE CASCADE ON DELETE RESTRICT,
+                FOREIGN KEY (source_id, journal_id)
+                    REFERENCES sources(source_id, journal_id)
+                    ON UPDATE CASCADE ON DELETE RESTRICT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO medical_records (
+                record_id, journal_id, source_id, source_row, date, source,
+                reason, findings, plan_or_recommendation,
+                limitations_or_uncertainty, additional_fields_json, imported_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            tuple(old_record[key] for key in (
+                "record_id",
+                "journal_id",
+                "source_id",
+                "source_row",
+                "date",
+                "source",
+                "reason",
+                "findings",
+                "plan_or_recommendation",
+                "limitations_or_uncertainty",
+                "additional_fields_json",
+                "imported_at",
+            )),
+        )
+
+    migrated_store = journal_store.JournalStore(store.store_path)
+    record = migrated_store.list_medical_records(journal["journal_id"])[0]
+
+    assert record["source_id"] == imported["source_id"]
+    assert record["source_row"] == 1
+    assert record["original_filename"] == "records.csv"
+    assert record["record_origin"] == "imported"
+    assert record["test_name"] == ""
+    assert record["result"] == ""

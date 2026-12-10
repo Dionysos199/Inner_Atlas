@@ -7,24 +7,104 @@ import requests
 from config import OLLAMA_URL, LLM_MODEL
 
 
-def chat(messages, schema=None, model=None, temperature=0.0, timeout=600):
+def chat(
+    messages,
+    schema=None,
+    model=None,
+    tools=None,
+    tool_choice=None,
+    return_response=False,
+    temperature=0.0,
+    timeout=600,
+):
     """messages: [{"role": "system"|"user"|"assistant", "content": str}].
     schema: optional JSON schema; Ollama then forces valid JSON in that shape."""
     payload = {
         "model": model or LLM_MODEL,
-        "messages": messages,
+        "messages": _ollama_messages(messages),
         "stream": False,
         "options": {"temperature": temperature},
     }
     if schema:
         payload["format"] = schema
+    if tools is not None:
+        payload["tools"] = tools
     r = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=timeout)
     r.raise_for_status()
-    return r.json()["message"]["content"]
+    message = r.json()["message"]
+    if return_response:
+        return message
+    return message["content"]
+
+
+def _ollama_messages(messages):
+    """Translate canonical tool-message history to Ollama's native wire format."""
+    tool_names_by_id = {
+        call.get("id"): call.get("function", {}).get("name")
+        for message in messages
+        if message.get("role") == "assistant"
+        for call in message.get("tool_calls", [])
+        if isinstance(call, dict)
+    }
+    converted = []
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            ollama_calls = []
+            for call in message["tool_calls"]:
+                function = call["function"]
+                arguments = function.get("arguments", "{}")
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments)
+                ollama_calls.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": function["name"],
+                            "arguments": arguments,
+                        },
+                    }
+                )
+            converted.append(
+                {
+                    "role": "assistant",
+                    "content": message.get("content") or "",
+                    "tool_calls": ollama_calls,
+                }
+            )
+        elif message.get("role") == "tool":
+            tool_name = message.get("name") or tool_names_by_id.get(
+                message.get("tool_call_id")
+            )
+            if not isinstance(tool_name, str) or not tool_name:
+                raise ValueError("Ollama tool results require a tool name.")
+            converted.append(
+                {
+                    "role": "tool",
+                    "tool_name": tool_name,
+                    "content": message["content"],
+                }
+            )
+        else:
+            converted.append(
+                {
+                    "role": message["role"],
+                    "content": message.get("content") or "",
+                }
+            )
+    return converted
 
 
 def openai_compatible_chat(
-    messages, model, base_url, api_key="", schema=None, temperature=0.0, timeout=600
+    messages,
+    model,
+    base_url,
+    api_key="",
+    schema=None,
+    tools=None,
+    tool_choice=None,
+    return_response=False,
+    temperature=0.0,
+    timeout=600,
 ):
     """Call an external OpenAI-compatible chat-completions API over HTTPS."""
     parsed_url = urlparse(base_url)
@@ -53,6 +133,10 @@ def openai_compatible_chat(
     }
     if schema:
         payload["response_format"] = {"type": "json_object"}
+    if tools is not None:
+        payload["tools"] = tools
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
 
     response = requests.post(
         f"{base_url.rstrip('/')}/chat/completions",
@@ -62,11 +146,18 @@ def openai_compatible_chat(
     )
     response.raise_for_status()
     try:
-        return response.json()["choices"][0]["message"]["content"]
+        response_data = response.json()
+        message = response_data["choices"][0]["message"]
     except (IndexError, KeyError, TypeError) as exc:
         raise ValueError(
             "The external API response did not contain a chat completion."
         ) from exc
+    if return_response:
+        return message
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise ValueError("The external API response did not contain text content.")
+    return content
 
 
 def test_openai_compatible_connection(model, base_url, api_key, timeout=30):
@@ -160,16 +251,22 @@ def anthropic_chat(messages, model, api_key, schema=None, temperature=0.0, timeo
 def create_chat_fn(provider, model, base_url=None, api_key=""):
     """Create a chat callable for the selected provider and model."""
     if provider == "ollama":
-        return partial(chat, model=model)
-    if provider == "openai-compatible":
-        return partial(
+        chat_fn = partial(chat, model=model)
+        chat_fn.supports_native_tools = True
+        return chat_fn
+    if provider in {"openai-compatible", "gemini-openai-compatible"}:
+        chat_fn = partial(
             openai_compatible_chat,
             model=model,
             base_url=base_url or "",
             api_key=api_key,
         )
+        chat_fn.supports_native_tools = provider == "gemini-openai-compatible"
+        return chat_fn
     if provider == "anthropic":
-        return partial(anthropic_chat, model=model, api_key=api_key)
+        chat_fn = partial(anthropic_chat, model=model, api_key=api_key)
+        chat_fn.supports_native_tools = False
+        return chat_fn
     raise ValueError(f"Unsupported LLM provider: {provider}")
 
 

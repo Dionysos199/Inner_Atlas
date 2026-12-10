@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import date as Date, datetime, timezone
 import hashlib
 import io
+import json
 import re
 import sqlite3
 import uuid
@@ -17,6 +18,15 @@ import ingest
 _ENTRY_ID_PATTERN = re.compile(r"N([0-9]+)\Z")
 _SUPPORTED_SUFFIXES = {".csv", ".json", ".jsonl"}
 _ENTRY_COLUMNS = ["id", "date", "text", "source"]
+_MEDICAL_RECORD_COLUMNS = (
+    "date",
+    "source",
+    "reason",
+    "findings",
+    "plan_or_recommendation",
+    "limitations_or_uncertainty",
+)
+_RESEARCH_DOCUMENT_FORMATS = {".pdf", ".txt", ".md"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS journals (
@@ -58,10 +68,53 @@ CREATE TABLE IF NOT EXISTS entries (
         ON UPDATE CASCADE ON DELETE RESTRICT
 );
 
+CREATE TABLE IF NOT EXISTS medical_records (
+    record_id TEXT PRIMARY KEY CHECK (length(record_id) > 0),
+    journal_id TEXT NOT NULL,
+    source_id TEXT,
+    source_row INTEGER CHECK (source_row IS NULL OR source_row > 0),
+    date TEXT NOT NULL CHECK (date(date) IS NOT NULL),
+    source TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    findings TEXT NOT NULL,
+    plan_or_recommendation TEXT NOT NULL,
+    limitations_or_uncertainty TEXT NOT NULL,
+    additional_fields_json TEXT NOT NULL DEFAULT '{}',
+    imported_at TEXT NOT NULL,
+    test_name TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',
+    unit TEXT NOT NULL DEFAULT '',
+    reference_range TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    UNIQUE (source_id, source_row),
+    FOREIGN KEY (journal_id)
+        REFERENCES journals(journal_id) ON UPDATE CASCADE ON DELETE RESTRICT,
+    FOREIGN KEY (source_id, journal_id)
+        REFERENCES sources(source_id, journal_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS research_documents (
+    document_id TEXT PRIMARY KEY CHECK (length(document_id) > 0),
+    journal_id TEXT NOT NULL,
+    original_filename TEXT NOT NULL CHECK (length(trim(original_filename)) > 0),
+    file_format TEXT NOT NULL CHECK (file_format IN ('pdf', 'txt', 'md')),
+    checksum TEXT NOT NULL CHECK (length(checksum) = 64),
+    content BLOB NOT NULL,
+    uploaded_at TEXT NOT NULL,
+    UNIQUE (journal_id, checksum),
+    FOREIGN KEY (journal_id)
+        REFERENCES journals(journal_id) ON UPDATE CASCADE ON DELETE RESTRICT
+);
+
 CREATE INDEX IF NOT EXISTS idx_entries_journal_date
     ON entries(journal_id, date);
 CREATE INDEX IF NOT EXISTS idx_entries_source
     ON entries(source_id, journal_id);
+CREATE INDEX IF NOT EXISTS idx_medical_records_journal_date
+    ON medical_records(journal_id, date);
+CREATE INDEX IF NOT EXISTS idx_research_documents_journal_uploaded
+    ON research_documents(journal_id, uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_sources_journal_filename
     ON sources(journal_id, original_filename);
 CREATE INDEX IF NOT EXISTS idx_sources_journal_checksum
@@ -263,6 +316,47 @@ def _assign_missing_ids(entries, existing_ids):
     return entries
 
 
+def _load_medical_records_csv(content):
+    try:
+        frame = pd.read_csv(
+            io.BytesIO(content),
+            dtype=str,
+            keep_default_na=False,
+            encoding="utf-8-sig",
+        )
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError("Medical-record CSV is empty.") from exc
+
+    missing = set(_MEDICAL_RECORD_COLUMNS) - set(frame.columns)
+    if missing:
+        raise ValueError(f"Missing columns: {missing}")
+    if frame.empty:
+        raise ValueError("Medical-record CSV contains no records.")
+
+    extra_columns = [
+        column for column in frame.columns if column not in _MEDICAL_RECORD_COLUMNS
+    ]
+    records = []
+    for row_number, row in enumerate(frame.to_dict(orient="records"), start=1):
+        record_date = row["date"]
+        try:
+            Date.fromisoformat(record_date)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid date in medical-record CSV row {row_number + 1}: "
+                f"{record_date!r}"
+            ) from exc
+        records.append({
+            **{column: row[column] for column in _MEDICAL_RECORD_COLUMNS},
+            "source_row": row_number,
+            "additional_fields_json": json.dumps(
+                {column: row[column] for column in extra_columns},
+                ensure_ascii=False,
+            ),
+        })
+    return records
+
+
 class JournalStore:
     """Create and manage local working journals in a SQLite database."""
 
@@ -273,6 +367,7 @@ class JournalStore:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as connection:
             connection.executescript(_SCHEMA)
+        self._ensure_manual_medical_record_schema()
 
     def _connect(self):
         connection = sqlite3.connect(self.store_path, timeout=30)
@@ -288,6 +383,94 @@ class JournalStore:
                 yield connection
         finally:
             connection.close()
+
+    def _ensure_manual_medical_record_schema(self):
+        required_columns = {
+            "test_name",
+            "result",
+            "unit",
+            "reference_range",
+            "notes",
+        }
+        with self._connection() as connection:
+            columns = {
+                row["name"]: row
+                for row in connection.execute(
+                    "PRAGMA table_info(medical_records)"
+                )
+            }
+            if (
+                required_columns <= columns.keys()
+                and not columns["source_id"]["notnull"]
+                and not columns["source_row"]["notnull"]
+            ):
+                return
+
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE medical_records_manual (
+                        record_id TEXT PRIMARY KEY
+                            CHECK (length(record_id) > 0),
+                        journal_id TEXT NOT NULL,
+                        source_id TEXT,
+                        source_row INTEGER
+                            CHECK (source_row IS NULL OR source_row > 0),
+                        date TEXT NOT NULL CHECK (date(date) IS NOT NULL),
+                        source TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        findings TEXT NOT NULL,
+                        plan_or_recommendation TEXT NOT NULL,
+                        limitations_or_uncertainty TEXT NOT NULL,
+                        additional_fields_json TEXT NOT NULL DEFAULT '{}',
+                        imported_at TEXT NOT NULL,
+                        test_name TEXT NOT NULL DEFAULT '',
+                        result TEXT NOT NULL DEFAULT '',
+                        unit TEXT NOT NULL DEFAULT '',
+                        reference_range TEXT NOT NULL DEFAULT '',
+                        notes TEXT NOT NULL DEFAULT '',
+                        UNIQUE (source_id, source_row),
+                        FOREIGN KEY (journal_id)
+                            REFERENCES journals(journal_id)
+                            ON UPDATE CASCADE ON DELETE RESTRICT,
+                        FOREIGN KEY (source_id, journal_id)
+                            REFERENCES sources(source_id, journal_id)
+                            ON UPDATE CASCADE ON DELETE RESTRICT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO medical_records_manual (
+                        record_id, journal_id, source_id, source_row, date,
+                        source, reason, findings, plan_or_recommendation,
+                        limitations_or_uncertainty, additional_fields_json,
+                        imported_at, test_name, result, unit, reference_range,
+                        notes
+                    )
+                    SELECT record_id, journal_id, source_id, source_row, date,
+                           source, reason, findings, plan_or_recommendation,
+                           limitations_or_uncertainty, additional_fields_json,
+                           imported_at, '', '', '', '', ''
+                    FROM medical_records
+                    """
+                )
+                connection.execute("DROP TABLE medical_records")
+                connection.execute(
+                    "ALTER TABLE medical_records_manual "
+                    "RENAME TO medical_records"
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_medical_records_journal_date
+                    ON medical_records(journal_id, date)
+                    """
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def create_journal(self, name):
         if not isinstance(name, str) or not name.strip():
@@ -533,6 +716,452 @@ class JournalStore:
             "entry_count": len(entries),
             "imported_at": imported_at,
         }
+
+    def import_medical_records(
+        self, journal_id, file_or_path, original_filename=None
+    ):
+        """Import structured medical-record CSV rows without creating journal entries."""
+        path = Path(file_or_path) if isinstance(file_or_path, (str, Path)) else None
+        if path is not None:
+            filename = original_filename or path.name
+            suffix = path.suffix.lower()
+            content = path.read_bytes()
+        else:
+            filename = original_filename or getattr(file_or_path, "name", None)
+            if not isinstance(filename, str) or not filename:
+                raise ValueError("original_filename is required for uploaded files.")
+            suffix = Path(filename).suffix.lower()
+            content = _file_bytes(file_or_path)
+        if suffix != ".csv":
+            raise ValueError("Use a .csv file for structured medical records.")
+
+        records = _load_medical_records_csv(content)
+        checksum = hashlib.sha256(content).hexdigest()
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+                ).fetchone() is None:
+                    raise ValueError(f"Journal not found: {journal_id}")
+
+                same_name = connection.execute(
+                    """
+                    SELECT * FROM sources
+                    WHERE journal_id = ? AND original_filename = ?
+                    """,
+                    (journal_id, filename),
+                ).fetchone()
+                if same_name is not None and same_name["checksum"] != checksum:
+                    connection.rollback()
+                    return {
+                        "status": "source_changed",
+                        "journal_id": journal_id,
+                        "original_filename": filename,
+                        "existing": {
+                            "source_id": same_name["source_id"],
+                            "checksum": same_name["checksum"],
+                            "imported_at": same_name["imported_at"],
+                        },
+                        "new_checksum": checksum,
+                    }
+
+                same_content = connection.execute(
+                    """
+                    SELECT * FROM sources
+                    WHERE journal_id = ? AND checksum = ?
+                    """,
+                    (journal_id, checksum),
+                ).fetchone()
+                existing_source = same_name or same_content
+                if existing_source is not None:
+                    existing_record_count = connection.execute(
+                        """
+                        SELECT COUNT(*) FROM medical_records
+                        WHERE journal_id = ? AND source_id = ?
+                        """,
+                        (journal_id, existing_source["source_id"]),
+                    ).fetchone()[0]
+                    if existing_record_count:
+                        connection.rollback()
+                        return {
+                            "status": (
+                                "already_imported"
+                                if same_name is not None
+                                else "identical_content"
+                            ),
+                            "journal_id": journal_id,
+                            "source_id": existing_source["source_id"],
+                            "original_filename": filename,
+                            "existing_filename": existing_source["original_filename"],
+                            "checksum": checksum,
+                            "source_format": existing_source["source_format"],
+                            "record_count": existing_record_count,
+                        }
+                    source_id = existing_source["source_id"]
+                else:
+                    source_id = uuid.uuid4().hex
+                    imported_at = _now()
+                    connection.execute(
+                        """
+                        INSERT INTO sources (
+                            source_id, journal_id, original_filename, checksum,
+                            source_format, imported_at
+                        ) VALUES (?, ?, ?, ?, 'csv', ?)
+                        """,
+                        (
+                            source_id,
+                            journal_id,
+                            filename,
+                            checksum,
+                            imported_at,
+                        ),
+                    )
+
+                imported_at = _now()
+                connection.executemany(
+                    """
+                    INSERT INTO medical_records (
+                        record_id, journal_id, source_id, source_row, date, source,
+                        reason, findings, plan_or_recommendation,
+                        limitations_or_uncertainty, additional_fields_json,
+                        imported_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            uuid.uuid4().hex,
+                            journal_id,
+                            source_id,
+                            record["source_row"],
+                            record["date"],
+                            record["source"],
+                            record["reason"],
+                            record["findings"],
+                            record["plan_or_recommendation"],
+                            record["limitations_or_uncertainty"],
+                            record["additional_fields_json"],
+                            imported_at,
+                        )
+                        for record in records
+                    ],
+                )
+                connection.execute(
+                    "UPDATE journals SET updated_at = ? WHERE journal_id = ?",
+                    (imported_at, journal_id),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+        result = {
+            "status": "imported",
+            "journal_id": journal_id,
+            "source_id": source_id,
+            "original_filename": filename,
+            "checksum": checksum,
+            "source_format": "csv",
+            "record_count": len(records),
+            "imported_at": imported_at,
+        }
+        if existing_source is not None:
+            result["existing_filename"] = existing_source["original_filename"]
+        return result
+
+    def list_medical_records(self, journal_id):
+        """Return structured medical records belonging to one journal."""
+        with self._connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+            ).fetchone() is None:
+                raise ValueError(f"Journal not found: {journal_id}")
+            rows = connection.execute(
+                """
+                SELECT m.record_id, m.journal_id, m.source_id, m.source_row,
+                       m.date, m.source, m.reason, m.findings,
+                       m.plan_or_recommendation, m.limitations_or_uncertainty,
+                       m.additional_fields_json, m.imported_at, m.test_name,
+                       m.result, m.unit, m.reference_range, m.notes,
+                       s.original_filename
+                FROM medical_records AS m
+                LEFT JOIN sources AS s
+                    ON s.source_id = m.source_id AND s.journal_id = m.journal_id
+                WHERE m.journal_id = ?
+                ORDER BY m.date, m.source_row, m.record_id
+                """,
+                (journal_id,),
+            ).fetchall()
+        records = [dict(row) for row in rows]
+        for record in records:
+            record["record_origin"] = (
+                "imported" if record["source_id"] is not None else "manual"
+            )
+            record["additional_fields"] = json.loads(
+                record.pop("additional_fields_json")
+            )
+        return records
+
+    def add_medical_test_record(
+        self,
+        journal_id,
+        record_date,
+        test_name,
+        result="",
+        unit="",
+        reference_range="",
+        notes="",
+    ):
+        """Create a manual lab result or diagnostic-test record."""
+        if isinstance(record_date, datetime):
+            record_date = record_date.date()
+        elif isinstance(record_date, str):
+            try:
+                record_date = Date.fromisoformat(record_date)
+            except ValueError as exc:
+                raise ValueError("Medical test date must be an ISO date.") from exc
+        if not isinstance(record_date, Date):
+            raise ValueError("Medical test date must be a date or ISO date string.")
+        if not isinstance(test_name, str) or not test_name.strip():
+            raise ValueError("Test name must not be empty.")
+
+        values = {}
+        for field_name, value in (
+            ("result", result),
+            ("unit", unit),
+            ("reference_range", reference_range),
+            ("notes", notes),
+        ):
+            if value is None:
+                value = ""
+            if not isinstance(value, str):
+                raise TypeError(f"{field_name} must be a string.")
+            values[field_name] = value.strip()
+
+        timestamp = _now()
+        record = {
+            "record_id": uuid.uuid4().hex,
+            "journal_id": journal_id,
+            "date": record_date.isoformat(),
+            "test_name": test_name.strip(),
+            **values,
+            "imported_at": timestamp,
+        }
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+                ).fetchone() is None:
+                    raise ValueError(f"Journal not found: {journal_id}")
+                connection.execute(
+                    """
+                    INSERT INTO medical_records (
+                        record_id, journal_id, source_id, source_row, date, source,
+                        reason, findings, plan_or_recommendation,
+                        limitations_or_uncertainty, additional_fields_json,
+                        imported_at, test_name, result, unit, reference_range, notes
+                    ) VALUES (?, ?, NULL, NULL, ?, '', '', '', '', '', '{}', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["record_id"],
+                        journal_id,
+                        record["date"],
+                        timestamp,
+                        record["test_name"],
+                        record["result"],
+                        record["unit"],
+                        record["reference_range"],
+                        record["notes"],
+                    ),
+                )
+                connection.execute(
+                    "UPDATE journals SET updated_at = ? WHERE journal_id = ?",
+                    (timestamp, journal_id),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        record["source_id"] = None
+        record["source_row"] = None
+        record["source"] = ""
+        record["reason"] = ""
+        record["findings"] = ""
+        record["plan_or_recommendation"] = ""
+        record["limitations_or_uncertainty"] = ""
+        record["original_filename"] = None
+        record["record_origin"] = "manual"
+        record["additional_fields"] = {}
+        return record
+
+    def remove_medical_record(self, journal_id, record_id):
+        """Remove one medical record without affecting its journal's other records."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+                ).fetchone() is None:
+                    raise ValueError(f"Journal not found: {journal_id}")
+                cursor = connection.execute(
+                    """
+                    DELETE FROM medical_records
+                    WHERE journal_id = ? AND record_id = ?
+                    """,
+                    (journal_id, record_id),
+                )
+                if cursor.rowcount:
+                    connection.execute(
+                        "UPDATE journals SET updated_at = ? WHERE journal_id = ?",
+                        (_now(), journal_id),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return cursor.rowcount > 0
+
+    def add_research_document(
+        self, journal_id, file_obj, original_filename=None
+    ):
+        """Store an original research document for one journal."""
+        filename = original_filename or getattr(file_obj, "name", None)
+        if not isinstance(filename, str) or not filename.strip():
+            raise ValueError("Research document filename must not be empty.")
+        file_format = Path(filename).suffix.lower().lstrip(".")
+        if f".{file_format}" not in _RESEARCH_DOCUMENT_FORMATS:
+            raise ValueError("Research documents must be PDF, TXT, or Markdown.")
+
+        content = _file_bytes(file_obj)
+        if not content:
+            raise ValueError("Research document must not be empty.")
+
+        checksum = hashlib.sha256(content).hexdigest()
+        uploaded_at = _now()
+        document_id = uuid.uuid4().hex
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+                ).fetchone() is None:
+                    raise ValueError(f"Journal not found: {journal_id}")
+                existing = connection.execute(
+                    """
+                    SELECT document_id, journal_id, original_filename,
+                           file_format, checksum, uploaded_at
+                    FROM research_documents
+                    WHERE journal_id = ? AND checksum = ?
+                    """,
+                    (journal_id, checksum),
+                ).fetchone()
+                if existing is not None:
+                    connection.commit()
+                    return {"status": "already_exists", **dict(existing)}
+
+                connection.execute(
+                    """
+                    INSERT INTO research_documents (
+                        document_id, journal_id, original_filename, file_format,
+                        checksum, content, uploaded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        document_id,
+                        journal_id,
+                        filename,
+                        file_format,
+                        checksum,
+                        content,
+                        uploaded_at,
+                    ),
+                )
+                connection.execute(
+                    "UPDATE journals SET updated_at = ? WHERE journal_id = ?",
+                    (uploaded_at, journal_id),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+        return {
+            "status": "uploaded",
+            "document_id": document_id,
+            "journal_id": journal_id,
+            "original_filename": filename,
+            "file_format": file_format,
+            "checksum": checksum,
+            "uploaded_at": uploaded_at,
+        }
+
+    def list_research_documents(self, journal_id):
+        """Return upload metadata for documents belonging to one journal."""
+        with self._connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+            ).fetchone() is None:
+                raise ValueError(f"Journal not found: {journal_id}")
+            rows = connection.execute(
+                """
+                SELECT document_id, journal_id, original_filename, file_format,
+                       checksum, uploaded_at
+                FROM research_documents
+                WHERE journal_id = ?
+                ORDER BY uploaded_at, original_filename, document_id
+                """,
+                (journal_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def load_research_documents(self, journal_id):
+        """Load stored document bytes for retrieval in one journal only."""
+        with self._connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+            ).fetchone() is None:
+                raise ValueError(f"Journal not found: {journal_id}")
+            rows = connection.execute(
+                """
+                SELECT document_id, journal_id, original_filename, file_format,
+                       checksum, content, uploaded_at
+                FROM research_documents
+                WHERE journal_id = ?
+                ORDER BY uploaded_at, original_filename, document_id
+                """,
+                (journal_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def remove_research_document(self, journal_id, document_id):
+        """Remove one document only when it belongs to the supplied journal."""
+        removed_at = _now()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+                ).fetchone() is None:
+                    raise ValueError(f"Journal not found: {journal_id}")
+                cursor = connection.execute(
+                    """
+                    DELETE FROM research_documents
+                    WHERE document_id = ? AND journal_id = ?
+                    """,
+                    (document_id, journal_id),
+                )
+                if cursor.rowcount:
+                    connection.execute(
+                        "UPDATE journals SET updated_at = ? WHERE journal_id = ?",
+                        (removed_at, journal_id),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return cursor.rowcount > 0
 
     def append_entry(self, journal_id, date, text, source="journal"):
         if isinstance(date, datetime):

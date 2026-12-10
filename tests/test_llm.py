@@ -42,6 +42,98 @@ def test_ollama_chat_uses_chat_endpoint(monkeypatch):
     assert calls[-1].endswith("/api/chat")
 
 
+def test_ollama_tool_messages_use_native_wire_format(monkeypatch):
+    calls = []
+
+    class ToolResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": "search_journal",
+                            "arguments": {"query": "headache"},
+                        },
+                    }],
+                }
+            }
+
+    def mock_post(url, **kwargs):
+        calls.append(kwargs)
+        return ToolResponse()
+
+    monkeypatch.setattr(llm.requests, "post", mock_post)
+    ollama_chat = llm.create_chat_fn("ollama", "llama3.1")
+    response = ollama_chat(
+        [{"role": "user", "content": "When was my headache?"}],
+        tools=[{"type": "function", "function": {"name": "search_journal"}}],
+        tool_choice="auto",
+        return_response=True,
+    )
+
+    assert response["tool_calls"][0]["function"]["name"] == "search_journal"
+    assert calls[0]["json"]["tools"][0]["function"]["name"] == "search_journal"
+
+    ollama_chat(
+        [
+            {"role": "user", "content": "When was my headache?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "search_journal",
+                        "arguments": '{"query":"headache"}',
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call-1",
+                "name": "search_journal",
+                "content": '{"results":[]}',
+            },
+        ],
+        tools=[{"type": "function", "function": {"name": "search_journal"}}],
+    )
+    assert calls[1]["json"]["messages"][1]["tool_calls"][0]["function"] == {
+        "name": "search_journal",
+        "arguments": {"query": "headache"},
+    }
+    assert calls[1]["json"]["messages"][2] == {
+        "role": "tool",
+        "tool_name": "search_journal",
+        "content": '{"results":[]}',
+    }
+
+
+def test_native_tool_capability_is_provider_specific():
+    assert llm.create_chat_fn("ollama", "llama3.1").supports_native_tools is True
+    assert llm.create_chat_fn(
+        "gemini-openai-compatible",
+        "gemini-model",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    ).supports_native_tools is True
+    assert llm.create_chat_fn(
+        "openai-compatible",
+        "external-model",
+        base_url="https://api.example.test/v1",
+    ).supports_native_tools is False
+    assert llm.create_chat_fn(
+        "anthropic",
+        "claude-model",
+        api_key="synthetic",
+    ).supports_native_tools is False
+
+
 def test_external_openai_compatible_request(monkeypatch):
     calls = []
 
@@ -72,6 +164,59 @@ def test_external_openai_compatible_request(monkeypatch):
             "timeout": 600,
         },
     )]
+
+
+def test_external_openai_compatible_sends_and_returns_native_tool_calls(monkeypatch):
+    calls = []
+
+    class ToolResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "search_journal",
+                                "arguments": '{"query":"headache","method":"keyword","k":3}',
+                            },
+                        }],
+                    }
+                }]
+            }
+
+    def mock_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return ToolResponse()
+
+    monkeypatch.setattr(llm.requests, "post", mock_post)
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "search_journal",
+            "parameters": {"type": "object"},
+        },
+    }]
+
+    response = llm.openai_compatible_chat(
+        [{"role": "user", "content": "When did my headache start?"}],
+        model="example-model",
+        base_url="https://api.example.test/v1/",
+        api_key="secret",
+        tools=tools,
+        tool_choice="auto",
+        return_response=True,
+    )
+
+    assert response["tool_calls"][0]["id"] == "call-1"
+    assert calls[0][1]["json"]["tools"] == tools
+    assert calls[0][1]["json"]["tool_choice"] == "auto"
 
 
 def test_gemini_connection_test_uses_configured_model_and_redacts_key(monkeypatch):

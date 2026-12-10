@@ -7,7 +7,7 @@ local Ollama model instead of a cloud API.
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import json
-import re
+import uuid
 
 import llm as llm_module
 import timeline
@@ -18,55 +18,59 @@ _CLASSIFIER_EXECUTOR = ThreadPoolExecutor(
     thread_name_prefix="journal-entry-classifier",
 )
 _CLASSIFICATION_TIMEOUT_SECONDS = 30
-_PERSONAL_REFERENCE = re.compile(r"\b(?:i|i['’]m|i['’]ve|i have|my|we|our)\b", re.I)
-_HEALTH_EXPERIENCE = re.compile(
-    r"\b(?:ache|aches|aching|allergy|anxious|anxiety|breathless|"
-    r"cough|cramp|dizzy|dizziness|fatigue|fever|headache|insomnia|"
-    r"medication|migraine|nausea|nauseous|pain|rash|sick|sleep|"
-    r"sleeping|slept|sore|symptom|tired|vomit)\b",
-    re.I,
-)
 
 _JOURNAL_CLASSIFICATION_SCHEMA = {
     "type": "object",
     "properties": {
         "is_personal_health_report": {"type": "boolean"},
         "date_phrase": {"type": ["string", "null"]},
+        "entry_text": {"type": ["string", "null"]},
     },
-    "required": ["is_personal_health_report", "date_phrase"],
+    "required": ["is_personal_health_report", "date_phrase", "entry_text"],
     "additionalProperties": False,
 }
 
-_JOURNAL_CLASSIFICATION_PROMPT = """Classify whether the user's message reports their own actual health experience.
-Return true only for a personal past or current experience. Return false for general
-medical questions or information, and for hypothetical or conditional statements.
-Do not rewrite the message or provide advice.
+_JOURNAL_CLASSIFICATION_PROMPT = """Use the recent conversation to interpret the current user message.
+Classify whether it reports the user's own actual health experience, or asks to
+record a health experience already reported. Return false for retrospective
+questions about journal facts, general medical questions, information, or
+hypothetical statements.
 
-For date_phrase, copy one exact date or relative-date phrase from the user's message,
-or return null if none is present. Never normalize, infer, or invent a date.
+When true, entry_text must be copied exactly from one user message in the
+conversation, selecting the health report rather than an instruction to record it.
+Never use assistant text as evidence or add details. Return null if no exact user
+message can be selected.
+For date_phrase, copy one exact date or relative-date phrase from entry_text, or
+return null if none is present. Never normalize, infer, or invent a date.
 Return only a JSON object with exactly these keys:
 - is_personal_health_report: boolean
-- date_phrase: string or null"""
+- date_phrase: string or null
+- entry_text: string or null"""
 
 
-def might_be_personal_health_experience(text):
-    """Cheap local gate before making an LLM classification request."""
-    return bool(
-        isinstance(text, str)
-        and _PERSONAL_REFERENCE.search(text)
-        and _HEALTH_EXPERIENCE.search(text)
-    )
-
-
-def classify_personal_health_report(text, llm_fn=None):
-    """Classify a likely health report without changing its original text."""
+def classify_personal_health_report(text, llm_fn=None, conversation_history=None):
+    """Classify a report in context and only return verbatim user-provided text."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("A non-empty message is required for classification.")
+    history = [
+        {"role": message["role"], "content": message["content"]}
+        for message in (conversation_history or [])[-8:]
+        if isinstance(message, dict)
+        and message.get("role") in {"user", "assistant"}
+        and isinstance(message.get("content"), str)
+    ]
+    transcript = {
+        "recent_conversation": history,
+        "current_user_message": text,
+    }
     classifier = llm_fn or llm_module.chat
     raw = classifier(
         [
             {"role": "system", "content": _JOURNAL_CLASSIFICATION_PROMPT},
-            {"role": "user", "content": text},
+            {
+                "role": "user",
+                "content": json.dumps(transcript, ensure_ascii=False),
+            },
         ],
         schema=_JOURNAL_CLASSIFICATION_SCHEMA,
         timeout=_CLASSIFICATION_TIMEOUT_SECONDS,
@@ -80,21 +84,39 @@ def classify_personal_health_report(text, llm_fn=None):
         or set(result) != {
             "is_personal_health_report",
             "date_phrase",
+            "entry_text",
         }
         or not isinstance(result.get("is_personal_health_report"), bool)
         or (
             result.get("date_phrase") is not None
             and not isinstance(result.get("date_phrase"), str)
         )
+        or (
+            result.get("entry_text") is not None
+            and not isinstance(result.get("entry_text"), str)
+        )
     ):
         raise ValueError("The classifier returned an invalid result.")
 
+    entry_text = result["entry_text"]
+    user_messages = [
+        message["content"]
+        for message in history
+        if message["role"] == "user"
+    ] + [text]
+    if result["is_personal_health_report"]:
+        if not entry_text or entry_text not in user_messages:
+            raise ValueError("The classifier returned ungrounded entry text.")
+    elif entry_text is not None:
+        raise ValueError("The classifier returned entry text for a non-report.")
+
     date_phrase = result["date_phrase"]
-    if not date_phrase or date_phrase not in text:
+    if not date_phrase or not entry_text or date_phrase not in entry_text:
         date_phrase = None
     return {
         "is_personal_health_report": result["is_personal_health_report"],
         "date_phrase": date_phrase,
+        "entry_text": entry_text,
     }
 
 
@@ -106,25 +128,93 @@ def resolve_entry_date(date_phrase, original_text, submission_date):
     return submission_date
 
 
-def submit_personal_health_classification(text, llm_fn=None):
+def submit_personal_health_classification(
+    text, llm_fn=None, conversation_history=None
+):
     """Run classification off the chat-response path."""
     return _CLASSIFIER_EXECUTOR.submit(
         classify_personal_health_report,
         text,
         llm_fn,
+        conversation_history,
     )
 
 SYSTEM = """You help a patient explore their own health journal and research notes.
 Rules:
-- Answer ONLY from the CONTEXT passages. Each passage has an id in square brackets.
-- After every statement, cite the passage ids it came from, like [N012] or [P003.2].
-- If the context does not contain the answer, say exactly: "I can't find that in the journal."
+- Answer general knowledge and conversational questions directly. Do not search the journal unless
+  evidence from the user's journal or research library would help.
+- Use the search_journal tool when a question requires journal facts, patient history, or specific
+  sources. Choose the search method and query needed for the question.
+- For latest or last-event questions, request sort="newest" and include the event type in the query.
+- Use the user's current message for a brief, natural acknowledgment. Do not infer
+  details beyond what the user said.
+- Use only CONTEXT passages for claims about the journal or research. Cite each such
+  statement with its passage id, like [N012] or [P003.2].
+- If a question about the journal is not answered by CONTEXT, say exactly:
+  "I can't find that in the journal."
 - Keep personal observations separate from published research; say which one a statement comes from.
-- Never diagnose, never recommend treatment or doses. Suggest questions to ask a doctor instead.
+- Never diagnose or recommend treatment or doses.
+- Use the user's wording and timing to distinguish a completed appointment from a future one.
+  For a completed appointment, acknowledge it and ask what happened or offer to record it;
+  do not give preparation advice unless the user asks.
+- For questions about the latest or last occurrence, compare the journal dates in the
+  context and cite the record with the latest date. These are journal event dates.
 - Use plain language a non-specialist can follow. Keep answers short."""
 
 CONDENSE = ("Rewrite the last user question as one standalone question, using the conversation "
             "for missing context. Return only the question.")
+
+
+MAX_TOOL_ITERATIONS = 4
+
+SEARCH_JOURNAL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_journal",
+        "description": (
+            "Search the user's local health journal and research library for evidence "
+            "needed to answer the current question."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "A focused search query.",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["keyword", "semantic", "hybrid"],
+                    "description": "The retrieval operation to use.",
+                },
+                "k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": (
+                        "Candidate count for semantic or hybrid search. Matching keyword "
+                        "results are also returned to preserve recall."
+                    ),
+                },
+                "date_from": {
+                    "type": "string",
+                    "description": "Optional inclusive lower event-date bound, YYYY-MM-DD.",
+                },
+                "date_to": {
+                    "type": "string",
+                    "description": "Optional inclusive upper event-date bound, YYYY-MM-DD.",
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": ["relevance", "newest", "oldest"],
+                    "description": "Order matching passages by relevance or event date.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 class JournalChat:
@@ -136,20 +226,238 @@ class JournalChat:
     def _standalone(self, question):
         if not (self.condense and self.history):
             return question
-        convo = "\n".join(f"User: {q}\nAssistant: {a}" for q, a in self.history[-self.turns:])
-        msgs = [{"role": "system", "content": CONDENSE},
-                {"role": "user", "content": f"{convo}\nUser: {question}"}]
+        convo = "\n".join(
+            f"User: {q}\nAssistant: {a}" for q, a in self.history[-self.turns:]
+        )
+        msgs = [
+            {"role": "system", "content": CONDENSE},
+            {"role": "user", "content": f"{convo}\nUser: {question}"},
+        ]
         return self.llm(msgs).strip() or question
 
-    def ask(self, question):
+    def _messages(self, question):
+        messages = [{"role": "system", "content": SYSTEM}]
+        for q, a in self.history[-self.turns:]:
+            messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+        messages.append({"role": "user", "content": question})
+        return messages
+
+    def _legacy_answer(self, question):
         standalone = self._standalone(question)
         hits = self.r.search(standalone, self.method, self.k)
-        context = "\n\n".join(f"[{i}] ({d.get('date', '')}, {d.get('source', '')}) {d['text']}"
-                              for i, _, d in hits)
-        msgs = [{"role": "system", "content": SYSTEM}]
-        for q, a in self.history[-self.turns:]:
-            msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
-        msgs.append({"role": "user", "content": f"CONTEXT:\n{context}\n\nQUESTION: {question}"})
-        answer = self.llm(msgs).strip()
+        keyword_hits = self.r.search(standalone, "keyword", None)
+        by_id = {doc_id: (doc_id, score, doc) for doc_id, score, doc in hits}
+        by_id.update(
+            {
+                doc_id: (doc_id, score, doc)
+                for doc_id, score, doc in keyword_hits
+            }
+        )
+        hits = sorted(
+            by_id.values(),
+            key=lambda hit: (str(hit[2].get("date") or ""), hit[0]),
+            reverse=True,
+        )
+        context = "\n\n".join(
+            f"[{doc_id}] ({doc.get('date', '')}, {doc.get('source', '')}) {doc['text']}"
+            for doc_id, _, doc in hits
+        )
+        messages = self._messages(question)
+        messages[-1]["content"] = f"CONTEXT:\n{context}\n\nQUESTION: {question}"
+        answer = self.llm(messages).strip()
+        return answer, [doc_id for doc_id, _, _ in hits]
+
+    @staticmethod
+    def _parse_date_argument(value, name):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be a YYYY-MM-DD string.")
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a valid YYYY-MM-DD date.") from exc
+        if parsed.isoformat() != value:
+            raise ValueError(f"{name} must use YYYY-MM-DD format.")
+        return parsed
+
+    def _execute_search(self, arguments):
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object.")
+        query = arguments.get("query")
+        method = arguments.get("method", "hybrid")
+        k = arguments.get("k", self.k)
+        date_from = self._parse_date_argument(arguments.get("date_from"), "date_from")
+        date_to = self._parse_date_argument(arguments.get("date_to"), "date_to")
+        sort = arguments.get("sort", "newest")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("search_journal requires a non-empty string query.")
+        if method not in self.r.METHODS:
+            raise ValueError("search_journal method must be keyword, semantic, or hybrid.")
+        if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 20:
+            raise ValueError("search_journal k must be an integer from 1 to 20.")
+        if sort not in {"relevance", "newest", "oldest"}:
+            raise ValueError("sort must be relevance, newest, or oldest.")
+        if date_from and date_to and date_from > date_to:
+            raise ValueError("date_from must not be later than date_to.")
+
+        retrieval_k = (
+            None
+            if method == "keyword" and sort in {"newest", "oldest"}
+            else k
+        )
+        hits = self.r.search(query.strip(), method, retrieval_k)
+        if method != "keyword":
+            keyword_hits = self.r.search(query.strip(), "keyword", None)
+            by_id = {doc_id: (doc_id, score, doc) for doc_id, score, doc in hits}
+            by_id.update(
+                {
+                    doc_id: (doc_id, score, doc)
+                    for doc_id, score, doc in keyword_hits
+                }
+            )
+            hits = list(by_id.values())
+
+        def event_date(hit):
+            value = hit[2].get("date")
+            try:
+                return date.fromisoformat(str(value))
+            except (TypeError, ValueError):
+                return None
+
+        hits = [
+            hit
+            for hit in hits
+            if (
+                (date_from is None or (event_date(hit) and event_date(hit) >= date_from))
+                and (date_to is None or (event_date(hit) and event_date(hit) <= date_to))
+            )
+        ]
+        if sort == "newest":
+            hits.sort(
+                key=lambda hit: (event_date(hit) or date.min, hit[0]),
+                reverse=True,
+            )
+        elif sort == "oldest":
+            hits.sort(key=lambda hit: (event_date(hit) or date.max, hit[0]))
+        results = [
+            {
+                "id": doc_id,
+                "event_date": doc.get("date") or None,
+                "source": doc.get("source", ""),
+                "text": doc["text"],
+            }
+            for doc_id, _, doc in hits
+        ]
+        return {
+            "results": results,
+            "source_ids": [doc_id for doc_id, _, _ in hits],
+        }
+
+    @staticmethod
+    def _normalize_tool_calls(tool_calls):
+        if not isinstance(tool_calls, list):
+            raise ValueError("The model returned malformed tool calls.")
+        normalized = []
+        seen_ids = set()
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                raise ValueError("The model returned a malformed tool call.")
+            function = call.get("function")
+            if (
+                not isinstance(function, dict)
+                or not isinstance(function.get("name"), str)
+                or not function["name"].strip()
+            ):
+                raise ValueError("The model returned a malformed tool function.")
+            call_id = call.get("id")
+            if (
+                not isinstance(call_id, str)
+                or not call_id.strip()
+                or call_id != call_id.strip()
+                or call_id in seen_ids
+            ):
+                call_id = f"call_{uuid.uuid4().hex}"
+            seen_ids.add(call_id)
+            normalized.append(
+                {
+                    **call,
+                    "id": call_id,
+                    "type": "function",
+                    "function": function,
+                }
+            )
+        return normalized
+
+    def ask(self, question):
+        tool_capable = getattr(self.llm, "supports_native_tools", False)
+        if not tool_capable:
+            answer, source_ids = self._legacy_answer(question)
+            self.history.append((question, answer))
+            return answer, source_ids
+
+        messages = self._messages(question)
+        source_ids = []
+        for _ in range(MAX_TOOL_ITERATIONS):
+            response = self.llm(
+                messages,
+                tools=[SEARCH_JOURNAL_TOOL],
+                tool_choice="auto",
+                return_response=True,
+            )
+
+            if isinstance(response, str):
+                answer = response.strip()
+                self.history.append((question, answer))
+                return answer, list(dict.fromkeys(source_ids))
+            if not isinstance(response, dict):
+                raise ValueError("The Gemini-compatible provider returned an invalid response.")
+
+            tool_calls = response.get("tool_calls")
+            if not isinstance(tool_calls, list) or not tool_calls:
+                answer = response.get("content")
+                if not isinstance(answer, str):
+                    raise ValueError("The model returned neither text nor tool calls.")
+                answer = answer.strip()
+                self.history.append((question, answer))
+                return answer, list(dict.fromkeys(source_ids))
+
+            tool_calls = self._normalize_tool_calls(tool_calls)
+            assistant_message = dict(response)
+            assistant_message["role"] = "assistant"
+            assistant_message["tool_calls"] = tool_calls
+            messages.append(assistant_message)
+
+            for tool_call in tool_calls:
+                tool_call_id = tool_call["id"]
+                function = tool_call["function"]
+                if function["name"] != "search_journal":
+                    tool_result = {"error": "Only the search_journal tool is available."}
+                else:
+                    raw_arguments = function.get("arguments", "{}")
+                    try:
+                        arguments = (
+                            json.loads(raw_arguments)
+                            if isinstance(raw_arguments, str)
+                            else raw_arguments
+                        )
+                        tool_result = self._execute_search(arguments)
+                        source_ids.extend(tool_result["source_ids"])
+                    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                        tool_result = {"error": str(exc)}
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "name": function["name"],
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
+
+        answer = (
+            "I reached the maximum number of journal-search steps. "
+            "Please refine the question and try again."
+        )
         self.history.append((question, answer))
-        return answer, [i for i, _, _ in hits]
+        return answer, list(dict.fromkeys(source_ids))

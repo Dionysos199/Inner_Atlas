@@ -23,8 +23,11 @@ class BM25Index:
         self.bm25 = BM25Okapi([tokenize(d["text"]) or ["_"] for d in docs])
 
     def search(self, query, k=10):
-        scores = self.bm25.get_scores(tokenize(query) or ["_"])
-        order = np.argsort(-scores)[:k]
+        query_tokens = tokenize(query)
+        scores = self.bm25.get_scores(query_tokens or ["_"])
+        order = np.argsort(-scores)
+        if k is not None:
+            order = order[:k]
         return [(self.ids[i], float(scores[i])) for i in order if scores[i] > 0]
 
 
@@ -175,7 +178,9 @@ class EmbeddingIndex:
         if query_vector.shape[0] != self.vecs.shape[1]:
             raise ValueError("Query embedding dimension does not match the index.")
         scores = self.vecs @ query_vector
-        order = np.argsort(-scores)[:k]
+        order = np.argsort(-scores)
+        if k is not None:
+            order = order[:k]
         return [(self.ids[i], float(scores[i])) for i in order]
 
 
@@ -185,7 +190,8 @@ def rrf(rankings, k=60, top=10):
     for ranking in rankings:
         for rank, (doc_id, _) in enumerate(ranking, 1):
             fused[doc_id] = fused.get(doc_id, 0.0) + 1.0 / (k + rank)
-    return sorted(fused.items(), key=lambda item: -item[1])[:top]
+    ranked = sorted(fused.items(), key=lambda item: -item[1])
+    return ranked if top is None else ranked[:top]
 
 
 class Retriever:
@@ -215,8 +221,12 @@ class Retriever:
         elif method == "semantic":
             result = self.emb.search(query, k)
         elif method == "hybrid":
+            candidate_count = 20 if k is not None else None
             result = rrf(
-                [self.bm25.search(query, 20), self.emb.search(query, 20)],
+                [
+                    self.bm25.search(query, candidate_count),
+                    self.emb.search(query, candidate_count),
+                ],
                 top=k,
             )
         else:
