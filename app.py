@@ -1,6 +1,6 @@
 """Local Streamlit interface for the personal health journal pipeline."""
 import hashlib
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 import uuid
 
@@ -12,6 +12,7 @@ import chat
 import config
 import conversation_store
 import extract
+import evidence
 import gemini_settings
 import journal_store
 import library
@@ -21,10 +22,7 @@ import retrieve
 import timeline_cache
 
 
-st.set_page_config(page_title="Personal Health Journal", layout="wide")
-st.title("Personal Health Journal")
-st.caption("Explore your journal timeline, search entries, and prepare a sourced appointment brief.")
-st.info("Run this app on your own computer and do not expose its Streamlit server to the internet.")
+st.set_page_config(page_title="Inner Atlas", layout="wide")
 
 
 def clear_derived_state():
@@ -38,58 +36,61 @@ def clear_derived_state():
 
 
 def _search_documents(entries, journal_id):
-    entry_docs = [
-        {
-            "id": row.id,
-            "text": row.text,
-            "date": str(row.date),
-            "source": row.source,
-        }
-        for row in entries.itertuples()
-    ]
+    source_records = {
+        source["source_id"]: source
+        for source in journal_db.list_sources(journal_id)
+    }
+    stored_entries = {
+        record["entry_id"]: record
+        for record in journal_db.list_entries(journal_id)
+    }
+    entry_docs = []
+    for row in entries.itertuples():
+        record = stored_entries.get(row.id)
+        if record is None:
+            raise ValueError(f"Journal entry not found in storage: {row.id}")
+        entry_docs.append(
+            evidence.adapt_journal_entry(
+                record,
+                source_records.get(record.get("source_id")),
+            ).to_search_document()
+        )
+
     library_docs = library.load_library(config.DATA / "library")
     journal_documents = journal_db.load_research_documents(journal_id)
     library_docs.extend(library.load_uploaded_documents(journal_documents))
     for record in journal_db.list_medical_records(journal_id):
-        record_fields = (
-            ("Test name", record["test_name"]),
-            ("Date", record["date"]),
-            ("Result / value", record["result"]),
-            ("Unit", record["unit"]),
-            ("Reference range", record["reference_range"]),
-            ("Notes", record["notes"]),
-            ("Provider/report source", record["source"]),
-            ("Reason", record["reason"]),
-            ("Findings", record["findings"]),
-            ("Plan / recommendation", record["plan_or_recommendation"]),
-            ("Limitations / uncertainty", record["limitations_or_uncertainty"]),
+        item = evidence.adapt_medical_record(
+            record,
+            source_records.get(record.get("source_id")),
         )
-        lines = [
-            f"{label}: {value}"
-            for label, value in record_fields
-            if value
-        ]
-        if record["original_filename"]:
-            lines.append(f"Imported file: {record['original_filename']}")
-            lines.append(f"Imported row: {record['source_row']}")
-        lines.extend(
-            f"{label}: {value}"
-            for label, value in record["additional_fields"].items()
-            if value
-        )
+        library_docs.append(item.to_search_document())
+    for medication in journal_db.list_medications(journal_id):
         library_docs.append(
-            {
-                "id": f"M{record['record_id']}",
-                "text": "\n".join(lines),
-                "date": record["date"],
-                "source": (
-                    f"medical_record:{record['original_filename']}"
-                    f"#row{record['source_row']}"
-                    if record["record_origin"] == "imported"
-                    else "medical_record:manual"
-                ),
-            }
+            evidence.adapt_medication(medication).to_search_document()
         )
+
+    uploaded_by_id = {
+        document["document_id"]: document for document in journal_documents
+    }
+    for document in library_docs:
+        if "evidence_item" in document:
+            continue
+        if document["source"].startswith("research:"):
+            document_id, separator, chunk_text = document["id"][1:].rpartition(".")
+            if not separator or document_id not in uploaded_by_id:
+                raise ValueError(
+                    f"Research passage has no stored source document: {document['id']}"
+                )
+            item = evidence.adapt_research_passage(
+                uploaded_by_id[document_id],
+                document["id"],
+                chunk_text,
+                document["text"],
+            )
+        else:
+            item = evidence.adapt_library_passage(document)
+        document["evidence_item"] = item
     return entry_docs, library_docs
 
 
@@ -137,6 +138,7 @@ _NAVIGATION_WIDGET_KEYS = {
 _NAVIGATION_WIDGET_PREFIXES = (
     "external_privacy_ack_",
     "journal_entry_date_",
+    "journal_entry_field_",
     "appointment_brief_start_",
     "appointment_brief_end_",
 )
@@ -185,16 +187,38 @@ def _poll_pending_journal_classification():
             )
         ):
             raise ValueError("The classifier returned an invalid result.")
-        if not classification["is_personal_health_report"]:
+        is_report = classification["is_personal_health_report"]
+        record_type = classification.get("record_type")
+        if record_type is None:
+            record_type = "journal_entry" if is_report else "none"
+        if record_type not in chat.RECORD_TYPES:
+            raise ValueError("The classifier returned an invalid record type.")
+        if not is_report:
+            if record_type != "none":
+                raise ValueError(
+                    "The classifier returned a record type for a non-report."
+                )
             st.session_state.pop("pending_journal_entry", None)
             st.rerun()
             return
+        if record_type == "none":
+            record_type = "journal_entry"
+
         entry_text = classification.get("entry_text")
         if (
             not isinstance(entry_text, str)
             or entry_text not in pending["candidate_user_texts"]
         ):
             raise ValueError("The classifier returned ungrounded entry text.")
+
+        raw_fields = classification.get("fields")
+        if record_type == "journal_entry":
+            fields = None
+        else:
+            record_type, fields = chat._normalize_structured_fields(
+                record_type, raw_fields
+            )
+
         date_phrase = classification.get("date_phrase")
         entry_date = chat.resolve_entry_date(
             date_phrase,
@@ -215,9 +239,120 @@ def _poll_pending_journal_classification():
         date_phrase if date_phrase and date_phrase in entry_text else None
     )
     pending["entry_date"] = entry_date
+    pending["record_type"] = record_type
+    pending["proposed_fields"] = fields
     pending["status"] = "proposal"
     st.session_state.pending_journal_entry = pending
     st.rerun()
+
+
+_PROPOSAL_HEADINGS = {
+    "journal_entry": "Potential journal entry",
+    "appointment": "Potential appointment / consultation",
+    "lab_result": "Potential lab result",
+    "medication": "Potential medication history",
+}
+
+_PROPOSAL_FIELD_SPECS = {
+    "appointment": (
+        ("source", "Provider / clinic", "text_input"),
+        ("reason", "Reason for visit", "text_input"),
+        ("findings", "Findings", "text_area"),
+        ("plan_or_recommendation", "Plan / recommendation", "text_area"),
+        ("limitations_or_uncertainty", "Limitations / uncertainty", "text_area"),
+        ("notes", "Notes", "text_area"),
+    ),
+    "lab_result": (
+        ("test_name", "Test name", "text_input"),
+        ("result", "Result / value (optional)", "text_input"),
+        ("unit", "Unit (optional)", "text_input"),
+        ("reference_range", "Reference range (optional)", "text_input"),
+        ("notes", "Notes (optional)", "text_area"),
+    ),
+    "medication": (
+        ("medication_name", "Medication name", "text_input"),
+        ("dose", "Dose (optional)", "text_input"),
+        ("frequency", "Frequency (optional)", "text_input"),
+        ("status", "Status (optional)", "text_input"),
+        ("notes", "Notes (optional)", "text_area"),
+    ),
+}
+
+
+def _render_proposal_fields(token, record_type, proposed_fields):
+    """Render editable widgets for structured proposal fields and return their session keys."""
+    specs = _PROPOSAL_FIELD_SPECS.get(record_type, ())
+    field_keys = {}
+    for field_name, _, _ in specs:
+        key = f"journal_entry_field_{token}_{field_name}"
+        if key not in st.session_state:
+            st.session_state[key] = str(proposed_fields.get(field_name) or "")
+        field_keys[field_name] = key
+
+    if record_type in {"lab_result", "medication"}:
+        primary_name, primary_label, _ = specs[0]
+        st.text_input(primary_label, key=field_keys[primary_name])
+        cols = st.columns(3)
+        for col, (field_name, label, _) in zip(cols, specs[1:4]):
+            col.text_input(label, key=field_keys[field_name])
+        notes_name, notes_label, _ = specs[4]
+        st.text_area(notes_label, key=field_keys[notes_name])
+    else:
+        for field_name, label, widget_kind in specs:
+            if widget_kind == "text_input":
+                st.text_input(label, key=field_keys[field_name])
+            else:
+                st.text_area(label, key=field_keys[field_name])
+    return field_keys
+
+
+def _save_proposal_record(store, pending, entry_date, edited_fields):
+    """Persist a confirmed proposal to the appropriate SQLite table."""
+    record_type = pending.get("record_type", "journal_entry")
+    journal_id = pending["journal_id"]
+    if record_type == "journal_entry":
+        saved = store.append_entry(
+            journal_id,
+            entry_date,
+            pending["original_text"],
+            source="conversation",
+        )
+        return f"Journal entry {saved['entry_id']} was saved."
+    if record_type == "appointment":
+        store.add_appointment_record(
+            journal_id,
+            entry_date,
+            source=edited_fields["source"],
+            reason=edited_fields["reason"],
+            findings=edited_fields["findings"],
+            plan_or_recommendation=edited_fields["plan_or_recommendation"],
+            limitations_or_uncertainty=edited_fields["limitations_or_uncertainty"],
+            notes=edited_fields["notes"],
+        )
+        return "Appointment record was saved."
+    if record_type == "lab_result":
+        store.add_medical_test_record(
+            journal_id,
+            entry_date,
+            edited_fields["test_name"],
+            result=edited_fields["result"],
+            unit=edited_fields["unit"],
+            reference_range=edited_fields["reference_range"],
+            notes=edited_fields["notes"],
+        )
+        return "Lab result record was saved."
+    if record_type == "medication":
+        store.add_medication_record(
+            journal_id,
+            entry_date,
+            edited_fields["medication_name"],
+            dose=edited_fields["dose"],
+            frequency=edited_fields["frequency"],
+            status=edited_fields["status"],
+            notes=edited_fields["notes"],
+        )
+        return "Medication record was saved."
+    raise ValueError(f"Unsupported proposal record type: {record_type}")
 
 
 def _render_pending_journal_entry(
@@ -271,7 +406,8 @@ def _render_pending_journal_entry(
                     st.session_state.pop("journal_index_refresh_error", None)
                     st.session_state["journal_index_refresh_notice"] = (
                         f"Search index refreshed: {entry_count} journal entries "
-                        f"and {library_count} research and medical-record passages."
+                        f"and {library_count} research, medical-record, and "
+                        "medication passages."
                     )
                     st.rerun()
 
@@ -286,8 +422,15 @@ def _render_pending_journal_entry(
         changed_context.append("conversation")
     context_matches = not changed_context
 
+    record_type = pending.get("record_type", "journal_entry")
+    proposed_fields = pending.get("proposed_fields") or {}
+    heading = _PROPOSAL_HEADINGS.get(record_type, "Potential journal entry")
+    date_label = "Entry date" if record_type == "journal_entry" else "Record date"
+
     with st.chat_message("assistant"):
-        st.markdown("**Potential journal entry**")
+        st.markdown(f"**{heading}**")
+        if record_type != "journal_entry":
+            st.caption("Source message")
         st.text(pending["original_text"])
         if not context_matches:
             st.warning(
@@ -302,8 +445,13 @@ def _render_pending_journal_entry(
             st.session_state[date_key] = pending["entry_date"]
         with st.form(f"journal_entry_confirmation_{pending['token']}"):
             st.date_input(
-                "Entry date",
+                date_label,
                 key=date_key,
+            )
+            field_keys = _render_proposal_fields(
+                pending["token"],
+                record_type,
+                proposed_fields,
             )
             cancel_col, save_col = st.columns(2)
             cancel = cancel_col.form_submit_button(
@@ -321,6 +469,8 @@ def _render_pending_journal_entry(
             st.session_state.pop("pending_journal_entry", None)
             st.session_state["journal_detection_notice"] = (
                 "Proposal cancelled. No journal entry was saved."
+                if record_type == "journal_entry"
+                else "Proposal cancelled. Nothing was saved."
             )
             st.rerun()
         if save:
@@ -333,23 +483,25 @@ def _render_pending_journal_entry(
                     "The proposal was not saved."
                 )
                 return
+            edited_fields = {
+                field_name: st.session_state.get(key, "")
+                for field_name, key in field_keys.items()
+            }
             try:
                 store = journal_store.JournalStore()
-                saved_entry = store.append_entry(
-                    pending["journal_id"],
+                saved_message = _save_proposal_record(
+                    store,
+                    pending,
                     st.session_state[date_key],
-                    pending["original_text"],
-                    source="conversation",
+                    edited_fields,
                 )
             except Exception as exc:
-                st.error(f"Could not save the journal entry. Details: {exc}")
+                st.error(f"Could not save the proposed record. Details: {exc}")
                 return
 
             st.session_state.pop("pending_journal_entry", None)
             clear_derived_state()
-            st.session_state["journal_entry_saved_notice"] = (
-                f"Journal entry {saved_entry['entry_id']} was saved."
-            )
+            st.session_state["journal_entry_saved_notice"] = saved_message
             try:
                 refreshed_entries = store.load_entries(pending["journal_id"])
                 with st.spinner("Refreshing the local search index..."):
@@ -361,9 +513,10 @@ def _render_pending_journal_entry(
                 st.session_state.entries_source = current_journal_name
                 st.session_state.pop("journal_index_refresh_error", None)
                 st.session_state["journal_entry_saved_notice"] = (
-                    f"Journal entry {saved_entry['entry_id']} was saved. "
+                    f"{saved_message} "
                     f"Search index refreshed with {entry_count} journal entries "
-                    f"and {library_count} research and medical-record passages."
+                    f"and {library_count} research, medical-record, and "
+                    "medication passages."
                 )
             except Exception as exc:
                 st.session_state.retriever = None
@@ -385,6 +538,53 @@ def _chat_history_pairs(messages):
             history.append((pending_question, message["content"]))
             pending_question = None
     return history
+
+
+def _message_local_date(created_at):
+    """Parse an ISO 8601 timestamp into a local calendar date, or None."""
+    if not isinstance(created_at, str) or not created_at.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(created_at.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.date()
+    return parsed.astimezone().date()
+
+
+def _group_conversation_messages_by_day(messages, today=None):
+    """Group messages into chronological daily sections and 'Earlier messages'."""
+    if today is None:
+        today = date.today()
+    earlier = []
+    dated = {}
+    for message in messages:
+        local_date = _message_local_date(message.get("created_at"))
+        if local_date is None:
+            earlier.append(message)
+        else:
+            dated.setdefault(local_date, []).append(message)
+
+    groups = []
+    if earlier:
+        count = len(earlier)
+        count_text = "1 message" if count == 1 else f"{count} messages"
+        groups.append(("earlier", f"Earlier messages ({count_text})", False, earlier))
+
+    for group_date in sorted(dated):
+        group_messages = dated[group_date]
+        count = len(group_messages)
+        count_text = "1 message" if count == 1 else f"{count} messages"
+        group_key = group_date.isoformat()
+        if group_date == today:
+            label = f"{group_key} · Today ({count_text})"
+            expanded = True
+        else:
+            label = f"{group_key} ({count_text})"
+            expanded = False
+        groups.append((group_key, label, expanded, group_messages))
+    return groups
 
 
 def _archive_label(snapshot):
@@ -575,6 +775,7 @@ try:
         )
         journals = journal_db.list_journals()
 except Exception as exc:
+    st.title("Inner Atlas")
     st.error(f"Could not load local journals. Details: {exc}")
     st.stop()
 
@@ -672,54 +873,68 @@ def _open_conversation_view():
     st.session_state["main_navigation"] = "Search & Chat / Conversations"
 
 
-selector_col, create_col, sample_col, conversation_col = st.columns(
-    [5, 1.4, 1.5, 1.8],
-    vertical_alignment="bottom",
-)
-with selector_col:
-    journal_choice = st.selectbox(
-        "Select journal",
-        journal_picker_options,
-        index=None,
-        format_func=lambda value: journal_by_id[value]["name"],
-        placeholder=(
-            "Sample data is active"
-            if selected_journal_id == sample_journal_id
-            else "Select a journal"
-        ),
-        disabled=not journal_picker_options,
-        key="journal_selector",
-        on_change=_save_navigation_widget_state,
-    )
-    if journal_choice is not None:
-        selected_journal_id = journal_choice
-with create_col:
-    with st.popover("New journal", icon=":material/add:"):
-        new_journal_name = st.text_input(
-            "Journal name",
-            key="new_journal_name",
-        ).strip()
-        st.button(
-            "Create journal",
-            disabled=not new_journal_name,
-            key="create_journal",
-            on_click=_create_journal_from_picker,
+with st.container(border=True, key="inner_atlas_header"):
+    title_col, privacy_col = st.columns([3, 2], vertical_alignment="center")
+    with title_col:
+        st.title("Inner Atlas")
+        st.caption(
+            "Personal health journal · Explore your timeline, search entries, "
+            "and prepare a sourced appointment brief."
         )
-with sample_col:
-    st.button(
-        "Sample data",
-        type="tertiary",
-        key="open_sample_journal",
-        on_click=_open_sample_journal,
+    with privacy_col:
+        st.info(
+            "Run this app on your own computer and do not expose its Streamlit "
+            "server to the internet."
+        )
+
+    selector_col, create_col, sample_col, conversation_col = st.columns(
+        [5, 1.4, 1.5, 1.8],
+        vertical_alignment="bottom",
     )
-with conversation_col:
-    st.button(
-        "Conversation",
-        icon=":material/chat:",
-        type="primary",
-        key="open_conversation_view",
-        on_click=_open_conversation_view,
-    )
+    with selector_col:
+        journal_choice = st.selectbox(
+            "Select journal",
+            journal_picker_options,
+            index=None,
+            format_func=lambda value: journal_by_id[value]["name"],
+            placeholder=(
+                "Sample data is active"
+                if selected_journal_id == sample_journal_id
+                else "Select a journal"
+            ),
+            disabled=not journal_picker_options,
+            key="journal_selector",
+            on_change=_save_navigation_widget_state,
+        )
+        if journal_choice is not None:
+            selected_journal_id = journal_choice
+    with create_col:
+        with st.popover("New journal", icon=":material/add:"):
+            new_journal_name = st.text_input(
+                "Journal name",
+                key="new_journal_name",
+            ).strip()
+            st.button(
+                "Create journal",
+                disabled=not new_journal_name,
+                key="create_journal",
+                on_click=_create_journal_from_picker,
+            )
+    with sample_col:
+        st.button(
+            "Sample data",
+            type="tertiary",
+            key="open_sample_journal",
+            on_click=_open_sample_journal,
+        )
+    with conversation_col:
+        st.button(
+            "Conversation",
+            icon=":material/chat:",
+            type="primary",
+            key="open_conversation_view",
+            on_click=_open_conversation_view,
+        )
 
 selected_journal = journal_by_id[selected_journal_id]
 st.session_state.active_journal_id = selected_journal_id
@@ -755,16 +970,65 @@ navigation_items = [
 ]
 if st.session_state.get("main_navigation") == "Appointment Brief":
     st.session_state["main_navigation"] = "Timeline"
-selected_section = st.sidebar.radio(
+st.markdown(
+    """
+    <style>
+    .st-key-main_navigation [data-testid="stRadio"] > div[role="radiogroup"] {
+        display: flex;
+        flex-direction: row;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        border-bottom: 1px solid #303741;
+        padding-bottom: 0.55rem;
+        margin-bottom: 0.35rem;
+    }
+    .st-key-main_navigation [data-testid="stRadio"] label[data-baseweb="radio"] {
+        background-color: #20252B;
+        border: 1px solid #303741;
+        border-radius: 6px;
+        padding: 0.45rem 0.95rem;
+        margin: 0;
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+    .st-key-main_navigation [data-testid="stRadio"] label[data-baseweb="radio"]:hover {
+        background-color: #282F37;
+        border-color: #46505D;
+    }
+    .st-key-main_navigation [data-testid="stRadio"] label[data-baseweb="radio"] > div:not(:has([data-testid="stMarkdownContainer"])) {
+        display: none;
+    }
+    .st-key-main_navigation [data-testid="stRadio"] label[data-baseweb="radio"] [data-testid="stMarkdownContainer"] p {
+        margin: 0;
+        color: #9AA4B2;
+        font-weight: 500;
+    }
+    .st-key-main_navigation [data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) {
+        background-color: #2B454D;
+        border-color: #5C939E;
+        box-shadow: inset 0 -2px 0 0 #79B2BD;
+    }
+    .st-key-main_navigation [data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) [data-testid="stMarkdownContainer"] p {
+        color: #F2F5F8;
+        font-weight: 600;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+selected_section = st.radio(
     "Navigation",
     navigation_items,
+    horizontal=True,
     key="main_navigation",
     label_visibility="collapsed",
     on_change=_save_navigation_widget_state,
+    width="stretch",
 )
 
+page_content = st.container(height=700, key="page_content")
 section_slots = {}
-section_slots["Settings"] = st.empty()
+section_slots["Settings"] = page_content.empty()
 with section_slots["Settings"].container():
     st.subheader("Language model")
     provider = st.selectbox(
@@ -953,7 +1217,7 @@ with section_slots["Settings"].container():
                 message = str(exc).replace(api_key, "[REDACTED]") if api_key else str(exc)
                 st.error(f"Gemini connection failed: {message}")
 
-section_slots["Journal"] = st.empty()
+section_slots["Journal"] = page_content.empty()
 with section_slots["Journal"].container():
     st.subheader("Journal")
     with st.container(border=True):
@@ -1112,62 +1376,76 @@ with section_slots["Journal"].container():
         except Exception as exc:
             st.error(f"Could not load medical records. Details: {exc}")
         else:
-            imported_records = [
-                record
-                for record in medical_records
-                if record["record_origin"] == "imported"
-            ]
-            if imported_records:
-                medical_records_df = pd.DataFrame(imported_records)
-                display_columns = {
-                    "date": "Date",
-                    "source": "Source",
-                    "reason": "Reason",
-                    "findings": "Findings",
-                    "plan_or_recommendation": "Plan / recommendation",
-                    "limitations_or_uncertainty": "Limitations / uncertainty",
+            if medical_records:
+                record_rows = []
+                visible_fields = {
+                    "date",
+                    "test_name",
+                    "result",
+                    "unit",
+                    "reference_range",
+                    "notes",
                 }
+                for record in medical_records:
+                    additional_fields = record["additional_fields"]
+                    normalized_fields = {
+                        str(name).strip().casefold(): value
+                        for name, value in additional_fields.items()
+                    }
+                    details = [
+                        (label, record[field])
+                        for label, field in (
+                            ("Source", "source"),
+                            ("Reason", "reason"),
+                            ("Findings", "findings"),
+                            ("Plan / recommendation", "plan_or_recommendation"),
+                            ("Limitations / uncertainty", "limitations_or_uncertainty"),
+                        )
+                        if record[field]
+                    ]
+                    details.extend(
+                        (str(name), value)
+                        for name, value in additional_fields.items()
+                        if (
+                            str(name).strip().casefold() not in visible_fields
+                            and value
+                        )
+                    )
+                    if record["original_filename"]:
+                        details.append(("Imported file", record["original_filename"]))
+                    record_rows.append(
+                        {
+                            "Test name": (
+                                record["test_name"]
+                                or normalized_fields.get("test_name", "")
+                            ),
+                            "Date": record["date"],
+                            "Result / value": (
+                                record["result"]
+                                or normalized_fields.get("result", "")
+                            ),
+                            "Unit": record["unit"]
+                            or normalized_fields.get("unit", ""),
+                            "Reference range": (
+                                record["reference_range"]
+                                or normalized_fields.get("reference_range", "")
+                            ),
+                            "Notes": record["notes"]
+                            or normalized_fields.get("notes", ""),
+                            "Record details": "\n".join(
+                                f"{label}: {value}" for label, value in details
+                            ),
+                        }
+                    )
                 st.dataframe(
-                    medical_records_df[list(display_columns)].rename(
-                        columns=display_columns
-                    ),
+                    pd.DataFrame(record_rows),
                     hide_index=True,
                 )
-                imported_filenames = sorted(
-                    {
-                        record["original_filename"]
-                        for record in imported_records
-                        if record["original_filename"]
-                    }
-                )
-                if imported_filenames:
-                    st.caption(
-                        "Imported from: " + ", ".join(imported_filenames)
-                    )
             else:
-                st.caption("No structured medical records have been imported.")
-
-            manual_records = [
-                record
-                for record in medical_records
-                if record["record_origin"] == "manual"
-            ]
-            if manual_records:
-                st.markdown("**Manually entered lab results and tests**")
-                for record in manual_records:
-                    with st.container(border=True):
-                        st.text(f"{record['test_name']} · {record['date']}")
-                        if record["result"]:
-                            value = record["result"]
-                            if record["unit"]:
-                                value += f" {record['unit']}"
-                            st.text(f"Result / value: {value}")
-                        if record["reference_range"]:
-                            st.text(
-                                f"Reference range: {record['reference_range']}"
-                            )
-                        if record["notes"]:
-                            st.text(f"Notes: {record['notes']}")
+                st.info(
+                    "No medical records for this journal yet. Add a test record "
+                    "or import a medical-record CSV above."
+                )
 
             if medical_records:
                 record_labels = {
@@ -1399,7 +1677,7 @@ if entries is None:
 
 st.caption(f"Current journal: {st.session_state.entries_source} | {len(entries)} entries")
 
-section_slots["Timeline"] = st.empty()
+section_slots["Timeline"] = page_content.empty()
 with section_slots["Timeline"].container():
     st.subheader("Extraction archives")
     try:
@@ -1755,7 +2033,7 @@ with section_slots["Timeline"].container():
                         + " | ".join(check["uncited"])
                     )
 
-section_slots["Search & Chat / Conversations"] = st.empty()
+section_slots["Search & Chat / Conversations"] = page_content.empty()
 with section_slots["Search & Chat / Conversations"].container():
     st.subheader("Search & Chat / Conversations")
     st.caption(
@@ -1919,11 +2197,25 @@ with section_slots["Search & Chat / Conversations"].container():
                 st.rerun()
             except Exception as exc:
                 st.error(f"Could not rename the conversation. Details: {exc}")
-        for message in selected_conversation["messages"]:
-            with st.chat_message(message["role"]):
-                st.write(message["content"])
-                if message["role"] == "assistant" and message.get("source_ids"):
-                    st.caption("Sources: " + ", ".join(message["source_ids"]))
+        for (
+            group_key,
+            label,
+            expanded,
+            group_messages,
+        ) in _group_conversation_messages_by_day(selected_conversation["messages"]):
+            with st.container(
+                key=f"conversation_group_{active_conversation_id}_{group_key}"
+            ):
+                with st.expander(
+                    label,
+                    expanded=expanded,
+                    key=f"conversation_day_{active_conversation_id}_{group_key}",
+                ):
+                    for message in group_messages:
+                        with st.chat_message(message["role"]):
+                            st.write(message["content"])
+                            if message["role"] == "assistant" and message.get("source_ids"):
+                                st.caption("Sources: " + ", ".join(message["source_ids"]))
 
     journal_chat = st.session_state.journal_chat
     if journal_chat is not None and selected_conversation is not None:

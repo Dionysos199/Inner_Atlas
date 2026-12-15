@@ -25,15 +25,33 @@ def test_classifier_accepts_a_completed_appointment_as_a_health_report():
         message,
         llm_fn=lambda messages, schema, timeout: json.dumps({
             "is_personal_health_report": True,
+            "record_type": "appointment",
             "date_phrase": "today",
             "entry_text": message,
+            "fields": {
+                "source": "endocrinologist",
+                "reason": None,
+                "findings": None,
+                "plan_or_recommendation": None,
+                "limitations_or_uncertainty": None,
+                "notes": None,
+            },
         }),
     )
 
     assert result == {
         "is_personal_health_report": True,
+        "record_type": "appointment",
         "date_phrase": "today",
         "entry_text": message,
+        "fields": {
+            "source": "endocrinologist",
+            "reason": "",
+            "findings": "",
+            "plan_or_recommendation": "",
+            "limitations_or_uncertainty": "",
+            "notes": "",
+        },
     }
 
 
@@ -44,8 +62,10 @@ def test_classifier_returns_only_personal_report_and_verbatim_date_phrase():
         calls.append((messages, schema, timeout))
         return json.dumps({
             "is_personal_health_report": True,
+            "record_type": "journal_entry",
             "date_phrase": "this morning",
             "entry_text": "I had a severe headache this morning.",
+            "fields": None,
         })
 
     result = chat.classify_personal_health_report(
@@ -55,8 +75,10 @@ def test_classifier_returns_only_personal_report_and_verbatim_date_phrase():
 
     assert result == {
         "is_personal_health_report": True,
+        "record_type": "journal_entry",
         "date_phrase": "this morning",
         "entry_text": "I had a severe headache this morning.",
+        "fields": None,
     }
     assert json.loads(calls[0][0][-1]["content"]) == {
         "recent_conversation": [],
@@ -64,8 +86,10 @@ def test_classifier_returns_only_personal_report_and_verbatim_date_phrase():
     }
     assert calls[0][1]["required"] == [
         "is_personal_health_report",
+        "record_type",
         "date_phrase",
         "entry_text",
+        "fields",
     ]
     assert calls[0][2] > 0
 
@@ -82,8 +106,10 @@ def test_classifier_uses_previous_health_report_for_entry_followup():
         seen.append(json.loads(messages[-1]["content"]))
         return json.dumps({
             "is_personal_health_report": True,
+            "record_type": "journal_entry",
             "date_phrase": "6 December 2026",
             "entry_text": report,
+            "fields": None,
         })
 
     result = chat.classify_personal_health_report(
@@ -94,8 +120,10 @@ def test_classifier_uses_previous_health_report_for_entry_followup():
 
     assert result == {
         "is_personal_health_report": True,
+        "record_type": "journal_entry",
         "date_phrase": "6 December 2026",
         "entry_text": report,
+        "fields": None,
     }
     assert seen[0]["recent_conversation"] == history
     assert seen[0]["current_user_message"] == "Make this as an entry."
@@ -107,8 +135,10 @@ def test_classifier_rejects_entry_text_not_copied_from_user_messages():
             "Make this an entry.",
             llm_fn=lambda messages, schema, timeout: json.dumps({
                 "is_personal_health_report": True,
+                "record_type": "journal_entry",
                 "date_phrase": None,
                 "entry_text": "I had a headache yesterday.",
+                "fields": None,
             }),
         )
 
@@ -118,15 +148,19 @@ def test_classifier_discards_a_date_phrase_not_present_in_original_message():
         "I had a headache.",
         llm_fn=lambda messages, schema, timeout: json.dumps({
             "is_personal_health_report": True,
+            "record_type": "journal_entry",
             "date_phrase": "yesterday",
             "entry_text": "I had a headache.",
+            "fields": None,
         }),
     )
 
     assert result == {
         "is_personal_health_report": True,
+        "record_type": "journal_entry",
         "date_phrase": None,
         "entry_text": "I had a headache.",
+        "fields": None,
     }
 
 
@@ -135,12 +169,145 @@ def test_classifier_can_reject_a_hypothetical_report():
         "If I had a migraine, what would that mean?",
         llm_fn=lambda messages, schema, timeout: json.dumps({
             "is_personal_health_report": False,
+            "record_type": "none",
             "date_phrase": None,
             "entry_text": None,
+            "fields": None,
         }),
     )
 
     assert result["is_personal_health_report"] is False
+    assert result["record_type"] == "none"
+    assert result["fields"] is None
+
+
+def test_classifier_extracts_lab_result_and_medication_structured_fields():
+    lab_message = "My ferritin came back at 42 ng/mL (range 15-150) yesterday."
+    lab_result = chat.classify_personal_health_report(
+        lab_message,
+        llm_fn=lambda messages, schema, timeout: json.dumps({
+            "is_personal_health_report": True,
+            "record_type": "lab_result",
+            "date_phrase": "yesterday",
+            "entry_text": lab_message,
+            "fields": {
+                "test_name": "Ferritin",
+                "result": "42",
+                "unit": "ng/mL",
+                "reference_range": "15-150",
+                "notes": None,
+            },
+        }),
+    )
+    assert lab_result == {
+        "is_personal_health_report": True,
+        "record_type": "lab_result",
+        "date_phrase": "yesterday",
+        "entry_text": lab_message,
+        "fields": {
+            "test_name": "Ferritin",
+            "result": "42",
+            "unit": "ng/mL",
+            "reference_range": "15-150",
+            "notes": "",
+        },
+    }
+
+    med_message = "I started magnesium 200 mg nightly today."
+    med_result = chat.classify_personal_health_report(
+        med_message,
+        llm_fn=lambda messages, schema, timeout: json.dumps({
+            "is_personal_health_report": True,
+            "record_type": "medication",
+            "date_phrase": "today",
+            "entry_text": med_message,
+            "fields": {
+                "medication_name": "Magnesium",
+                "dose": "200 mg",
+                "frequency": "nightly",
+                "status": "started",
+                "notes": None,
+            },
+        }),
+    )
+    assert med_result == {
+        "is_personal_health_report": True,
+        "record_type": "medication",
+        "date_phrase": "today",
+        "entry_text": med_message,
+        "fields": {
+            "medication_name": "Magnesium",
+            "dose": "200 mg",
+            "frequency": "nightly",
+            "status": "started",
+            "notes": "",
+        },
+    }
+
+
+def test_classifier_falls_back_to_journal_entry_when_mixed_or_incomplete():
+    mixed_message = "My ferritin was 42 ng/mL and I started iron 65 mg today."
+    mixed_result = chat.classify_personal_health_report(
+        mixed_message,
+        llm_fn=lambda messages, schema, timeout: json.dumps({
+            "is_personal_health_report": True,
+            "record_type": "lab_result",
+            "date_phrase": "today",
+            "entry_text": mixed_message,
+            "fields": {
+                "test_name": "Ferritin",
+                "result": "42",
+                "medication_name": "Iron",
+            },
+        }),
+    )
+    assert mixed_result == {
+        "is_personal_health_report": True,
+        "record_type": "journal_entry",
+        "date_phrase": "today",
+        "entry_text": mixed_message,
+        "fields": None,
+    }
+
+    incomplete_message = "I got a blood test today."
+    incomplete_result = chat.classify_personal_health_report(
+        incomplete_message,
+        llm_fn=lambda messages, schema, timeout: json.dumps({
+            "is_personal_health_report": True,
+            "record_type": "lab_result",
+            "date_phrase": "today",
+            "entry_text": incomplete_message,
+            "fields": {"test_name": "", "result": ""},
+        }),
+    )
+    assert incomplete_result["record_type"] == "journal_entry"
+    assert incomplete_result["fields"] is None
+
+
+def test_classifier_rejects_invalid_record_type_or_fields_for_non_report():
+    with pytest.raises(ValueError, match="record type for a non-report"):
+        chat.classify_personal_health_report(
+            "What causes headaches?",
+            llm_fn=lambda messages, schema, timeout: json.dumps({
+                "is_personal_health_report": False,
+                "record_type": "journal_entry",
+                "date_phrase": None,
+                "entry_text": None,
+                "fields": None,
+            }),
+        )
+
+    with pytest.raises(ValueError, match="fields for a non-report"):
+        chat.classify_personal_health_report(
+            "What causes headaches?",
+            llm_fn=lambda messages, schema, timeout: json.dumps({
+                "is_personal_health_report": False,
+                "record_type": "none",
+                "date_phrase": None,
+                "entry_text": None,
+                "fields": {"notes": "unexpected"},
+            }),
+        )
 
 
 def test_date_phrase_is_resolved_relative_to_submission_date():

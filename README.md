@@ -1,4 +1,4 @@
-# Personal Health Journal (local, privacy-preserving)
+# Inner Atlas (local, privacy-preserving personal health journal)
 
 Entries in, structured timeline out, searchable with sources, appointment brief with citations.
 Built from the course RAG notebook (retriever + memory + prompt + LLM), rewritten step by step so each stage can be measured.
@@ -14,11 +14,11 @@ Built from the course RAG notebook (retriever + memory + prompt + LLM), rewritte
 ## Setup (once)
 1. Install Ollama, then `ollama pull llama3.1`
 2. `pip install -r requirements.txt`
-3. `python tests/test_pipeline.py`  (checks the code with a mock model, no Ollama needed)
+3. `pytest`  (runs the full test suite with mock models, no Ollama or external API needed)
 4. `jupyter notebook journal.ipynb` and run it top to bottom on the sample data.
 
 ## Streamlit interface
-From this directory, run `streamlit run app.py`. The first screen is **Search & Chat / Conversations**. Use **Journal** to create and switch journals, select the bundled synthetic sample, upload CSV/JSON/JSONL entries with `date` and `text` fields, import a folder of dated TXT entries, add structured medical-record CSVs, enter lab or diagnostic-test records manually, or upload journal-scoped research materials in PDF, TXT, or Markdown format. **Timeline** includes the Appointment Brief section; **Settings** contains model controls.
+From this directory, run `streamlit run app.py`. The first screen is **Search & Chat / Conversations**. Use **Journal** to create and switch journals, select the bundled synthetic sample, upload CSV/JSON/JSONL entries with `date` and `text` fields, import a folder of dated TXT entries, add structured medical-record CSVs, enter lab or diagnostic-test records manually (automated extraction from uploaded PDFs or images is not implemented yet), or upload journal-scoped research materials in PDF, TXT, or Markdown format. **Timeline** includes the Appointment Brief section; **Settings** contains model controls.
 
 Run Streamlit only on your own computer and do not expose its server publicly when using personal entries. The default language model is local Ollama. External mode offers an OpenAI-compatible HTTPS chat-completions API or Anthropic Claude. Gemini uses Google's OpenAI-compatible endpoint; its base URL and model are saved in the Git-ignored `.streamlit/gemini.toml`, and its API key is saved in `.streamlit/secrets.toml` (or can be supplied through Streamlit secrets or `GEMINI_API_KEY`). The local secrets file is plaintext; do not commit it. External requests require an explicit privacy-risk acknowledgment before sending journal-derived data.
 Semantic search uses a local embedding model.
@@ -42,13 +42,16 @@ Global papers and notes: drop `.txt`, `.md` or `.pdf` into `data/library/`. Jour
 After day 3 you have a working prototype. The measured results (extraction F1, retrieval hit@k, citation rate) need the labeling to be finished.
 
 ## What is tested and what is not
-Tested with a mock model: parsing, date resolution, quote check, indexes, fusion, chat memory, brief citation check, metrics, plot.
+Tested with mock models and fakes (`pytest`): Streamlit UI flows, SQLite journal/conversation stores, LLM provider clients, Gemini settings, parsing, date resolution, quote check, indexes, fusion, chat memory and tool calls, brief citation check, metrics, plot.
 **Not tested: the quality of any real model.** Whether llama3.1 extracts well from your entries, in your languages, is exactly what the evaluation measures. Expect mistakes, especially with relative dates and non-English text.
 
 ## Files
-config - settings | llm - Ollama client | schema - event fields and evidence labels | ingest - load, redact, split
-extract - entries to events | timeline - dates and table | library - papers to passages | retrieve - keyword, semantic, hybrid
-chat - chat with memory | brief - brief and citation check | patterns - timeline plot | evaluate - all measurements
+app - Streamlit UI | config - settings | llm - Ollama, OpenAI-compatible, Gemini, and Claude clients | gemini_settings - local Gemini config
+journal_store - SQLite journals, entries, medical records, and research uploads | conversation_store - SQLite conversations
+schema - event fields and evidence labels | ingest - load, redact, split | extract - entries to events
+timeline - dates and table | timeline_cache - extraction snapshots | library - papers and uploads to passages
+retrieve - keyword, semantic, hybrid | chat - chat with memory and entry detection | brief - brief and citation check
+patterns - timeline plot | evaluate - all measurements
 
 ## Limits
 No diagnosis, treatment advice or doses. The plot shows timing only. One person's data: findings do not generalize and do not show cause.

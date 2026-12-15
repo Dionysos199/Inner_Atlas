@@ -1,4 +1,6 @@
+from datetime import datetime, timezone
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -47,6 +49,10 @@ def test_conversation_history_persists_in_order_and_is_journal_scoped(tmp_path):
         ("assistant", "The journal mentions it in February."),
     ]
     assert restored["messages"][1]["source_ids"] == ["N012"]
+    for message in restored["messages"]:
+        parsed_timestamp = datetime.fromisoformat(message["created_at"])
+        assert parsed_timestamp.tzinfo is not None
+        assert parsed_timestamp.utcoffset() == timezone.utc.utcoffset(None)
     assert [item["id"] for item in conversation_store.list_conversations(
         journal_id=first["journal_id"], store_dir=tmp_path
     )] == [conversation["id"]]
@@ -86,9 +92,11 @@ def test_legacy_conversations_migrate_unassigned_and_require_explicit_assignment
     assert [(item["id"], item["journal_id"]) for item in unassigned] == [
         ("legacy-1", None)
     ]
-    assert conversation_store.get_conversation(
+    legacy_restored = conversation_store.get_conversation(
         "legacy-1", store_dir=tmp_path
-    )["messages"][0]["content"] == "Old question"
+    )
+    assert legacy_restored["messages"][0]["content"] == "Old question"
+    assert legacy_restored["messages"][0]["created_at"] is None
 
     conversation_store.assign_conversation(
         "legacy-1", first["journal_id"], store_dir=tmp_path
@@ -142,3 +150,69 @@ def test_conversation_store_rejects_invalid_messages(tmp_path):
         conversation_store.append_message(
             conversation["id"], "user", "  ", store_dir=tmp_path
         )
+
+
+def test_existing_conversation_messages_table_migrates_without_losing_messages(
+    tmp_path,
+):
+    journal = _journal(tmp_path)
+    conversation = conversation_store.create_conversation(
+        journal["journal_id"], store_dir=tmp_path
+    )
+    db_path = tmp_path / "journals.sqlite3"
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("DROP TABLE conversation_messages")
+        connection.execute(
+            """
+            CREATE TABLE conversation_messages (
+                message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL CHECK (length(trim(content)) > 0),
+                source_ids_json TEXT NOT NULL DEFAULT '[]',
+                UNIQUE (conversation_id, position),
+                FOREIGN KEY (conversation_id)
+                    REFERENCES conversations(conversation_id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO conversation_messages (
+                conversation_id, position, role, content, source_ids_json
+            ) VALUES (?, 0, 'user', 'Historical message', '[]')
+            """,
+            (conversation["id"],),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    migrated = conversation_store.get_conversation(
+        conversation["id"], store_dir=tmp_path
+    )
+    assert migrated["messages"] == [
+        {
+            "role": "user",
+            "content": "Historical message",
+            "source_ids": [],
+            "created_at": None,
+        }
+    ]
+
+    updated = conversation_store.append_message(
+        conversation["id"],
+        "assistant",
+        "Follow-up answer",
+        source_ids=["N001"],
+        store_dir=tmp_path,
+    )
+    assert [message["content"] for message in updated["messages"]] == [
+        "Historical message",
+        "Follow-up answer",
+    ]
+    assert updated["messages"][0]["created_at"] is None
+    assert datetime.fromisoformat(updated["messages"][1]["created_at"]).tzinfo is not None

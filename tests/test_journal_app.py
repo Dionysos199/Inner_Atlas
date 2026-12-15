@@ -1,5 +1,5 @@
 from concurrent.futures import Future
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 import sys
 from pathlib import Path
@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 import config
 import chat
 import conversation_store
+import evidence
 import gemini_settings
 import journal_store
 import llm
@@ -472,15 +473,17 @@ def test_medical_record_upload_displays_only_the_selected_journal(
     assert any("Imported 1 medical records" in item.value for item in app.success)
     first_table = app.dataframe[0].value
     assert list(first_table.columns) == [
+        "Test name",
         "Date",
-        "Source",
-        "Reason",
-        "Findings",
-        "Plan / recommendation",
-        "Limitations / uncertainty",
+        "Result / value",
+        "Unit",
+        "Reference range",
+        "Notes",
+        "Record details",
     ]
-    assert first_table["Reason"].tolist() == ["First reason"]
-    assert first_table["Source"].tolist() == ["First clinic"]
+    assert first_table["Test name"].tolist() == [""]
+    assert "Source: First clinic" in first_table["Record details"].iloc[0]
+    assert "Findings: First finding" in first_table["Record details"].iloc[0]
 
     selector = next(
         widget for widget in app.selectbox if widget.label == "Select journal"
@@ -496,7 +499,7 @@ def test_medical_record_upload_displays_only_the_selected_journal(
 
     assert not app.exception
     second_table = app.dataframe[0].value
-    assert second_table["Reason"].tolist() == ["Second reason"]
+    assert second_table["Test name"].tolist() == [""]
 
     selector = next(
         widget for widget in app.selectbox if widget.label == "Select journal"
@@ -504,7 +507,80 @@ def test_medical_record_upload_displays_only_the_selected_journal(
     app.selectbox(key="journal_selector").select(first["journal_id"]).run()
 
     assert not app.exception
-    assert app.dataframe[0].value["Reason"].tolist() == ["First reason"]
+    assert app.dataframe[0].value["Test name"].tolist() == [""]
+
+
+def test_medical_records_display_all_fields_and_isolate_journals(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+    store.add_medical_test_record(
+        first["journal_id"],
+        "2026-03-14",
+        "Hemoglobin",
+        result="13.8",
+        unit="g/dL",
+        reference_range="12.0-16.0",
+        notes="First journal lab note.",
+    )
+    store.import_medical_records(
+        first["journal_id"],
+        _UploadedCsv(
+            "first_results.csv",
+            b"date,source,reason,findings,plan_or_recommendation,"
+            b"limitations_or_uncertainty,test_name,result,unit,reference_range,notes\n"
+            b"2026-03-15,First clinic,Ferritin panel,First finding,Review,"
+            b"First limitation,Ferritin,42,ng/mL,15-150,First imported note\n",
+        ),
+    )
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    _navigate_to(app, "Journal")
+    first_table = app.dataframe[0].value
+
+    assert not app.exception
+    assert first_table["Test name"].tolist() == ["Hemoglobin", "Ferritin"]
+    assert first_table["Date"].tolist() == ["2026-03-14", "2026-03-15"]
+    assert first_table["Result / value"].tolist() == ["13.8", "42"]
+    assert first_table["Unit"].tolist() == ["g/dL", "ng/mL"]
+    assert first_table["Reference range"].tolist() == ["12.0-16.0", "15-150"]
+    assert first_table["Notes"].tolist() == [
+        "First journal lab note.",
+        "First imported note",
+    ]
+
+    app.selectbox(key="journal_selector").select(second["journal_id"]).run()
+
+    assert not app.exception
+    assert not app.dataframe
+    assert any(
+        "No medical records for this journal yet." in item.value
+        for item in app.info
+    )
+
+    store.add_medical_test_record(
+        second["journal_id"],
+        "2026-04-02",
+        "Knee MRI",
+        notes="Second journal imaging note.",
+    )
+    app.run()
+
+    assert not app.exception
+    second_table = app.dataframe[0].value
+    assert second_table["Test name"].tolist() == ["Knee MRI"]
+    assert second_table["Notes"].tolist() == ["Second journal imaging note."]
+
+    app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+
+    assert not app.exception
+    assert app.dataframe[0].value["Test name"].tolist() == [
+        "Hemoglobin",
+        "Ferritin",
+    ]
 
 
 def test_medical_record_upload_displays_duplicate_statuses(tmp_path, monkeypatch):
@@ -587,13 +663,20 @@ def test_manual_medical_test_record_can_be_created_viewed_and_removed(
     assert records[0]["notes"] == "Routine blood test."
     assert records[0]["record_origin"] == "manual"
     assert any("Added Hemoglobin" in item.value for item in app.success)
+    assert app.dataframe[0].value["Test name"].tolist() == ["Hemoglobin"]
 
     app.selectbox(key="journal_selector").select(second["journal_id"]).run()
     assert not app.exception
     assert store.list_medical_records(second["journal_id"]) == []
-    assert not any("Hemoglobin" in item.value for item in app.get("text"))
+    assert not app.dataframe
+    assert any(
+        "No medical records for this journal yet." in item.value
+        for item in app.info
+    )
 
     app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+    assert not app.exception
+    assert app.dataframe[0].value["Test name"].tolist() == ["Hemoglobin"]
     app.selectbox(
         key=f"medical_record_to_remove_{first['journal_id']}"
     ).select(records[0]["record_id"])
@@ -618,6 +701,13 @@ def test_medical_records_are_included_only_for_the_selected_journal_retrieval(
         result="13.8",
         unit="g/dL",
         notes="First private lab note.",
+    )
+    first_medication = store.add_medication_record(
+        first["journal_id"],
+        "2026-03-16",
+        "Vitamin D",
+        dose="1,000 IU",
+        frequency="daily",
     )
     store.import_medical_records(
         first["journal_id"],
@@ -663,6 +753,24 @@ def test_medical_records_are_included_only_for_the_selected_journal_retrieval(
     assert any("First private finding" in text for text in first_context)
     assert any("first_results.csv" in text for text in first_context)
     assert not any("Second private" in text for text in first_context)
+    medical_document = next(
+        document
+        for document in retriever_calls[-1]
+        if document["id"] == f"M{first_manual['record_id']}"
+    )
+    medication_document = next(
+        document
+        for document in retriever_calls[-1]
+        if document["id"] == f"MED{first_medication['medication_id']}"
+    )
+    assert medical_document["evidence_item"].record_type == "medical_record"
+    assert medical_document["evidence_item"].record_id == first_manual["record_id"]
+    assert medical_document["evidence_item"].journal_id == first["journal_id"]
+    assert medication_document["evidence_item"].record_type == "medication"
+    assert medication_document["evidence_item"].record_id == first_medication[
+        "medication_id"
+    ]
+    assert medication_document["evidence_item"].journal_id == first["journal_id"]
 
     app.selectbox(key="journal_selector").select(second["journal_id"]).run()
     app.button(key="build_search_index").click().run()
@@ -767,10 +875,25 @@ def test_retrieval_receives_only_selected_journal_research_materials(
     app.button(key="build_search_index").click().run()
 
     assert not app.exception
-    first_doc_texts = [document["text"] for document in retriever_calls[-1]]
+    first_documents = retriever_calls[-1]
+    first_doc_texts = [document["text"] for document in first_documents]
     assert any("First private entry." in text for text in first_doc_texts)
     assert any("First private research phrase." in text for text in first_doc_texts)
     assert not any("Second private" in text for text in first_doc_texts)
+    first_entry = next(document for document in first_documents if document["id"] == "N001")
+    first_research = next(
+        document
+        for document in first_documents
+        if document["source"].startswith("research:")
+    )
+    assert isinstance(first_entry["evidence_item"], evidence.EvidenceItem)
+    assert first_entry["evidence_item"].record_id == "N001"
+    assert first_entry["evidence_item"].journal_id == first["journal_id"]
+    assert first_entry["evidence_item"].source_text == "First private entry."
+    assert isinstance(first_research["evidence_item"], evidence.EvidenceItem)
+    assert first_research["evidence_item"].record_type == "research_document"
+    assert first_research["evidence_item"].journal_id == first["journal_id"]
+    assert first_research["evidence_item"].event_date is None
 
     app.selectbox(key="journal_selector").select(second["journal_id"]).run()
     app.button(key="build_search_index").click().run()
@@ -780,6 +903,12 @@ def test_retrieval_receives_only_selected_journal_research_materials(
     assert any("Second private entry." in text for text in second_doc_texts)
     assert any("Second private research phrase." in text for text in second_doc_texts)
     assert not any("First private" in text for text in second_doc_texts)
+    second_entry = next(
+        document
+        for document in retriever_calls[-1]
+        if document["id"] == "N001"
+    )
+    assert second_entry["evidence_item"].journal_id == second["journal_id"]
 
 
 def test_gemini_settings_persist_custom_model_and_base_url_across_restart(
@@ -1144,8 +1273,10 @@ def test_ordinary_chat_is_rejected_by_contextual_journal_classification(
     future = Future()
     future.set_result({
         "is_personal_health_report": False,
+        "record_type": "none",
         "date_phrase": None,
         "entry_text": None,
+        "fields": None,
     })
     submitted = []
 
@@ -1177,14 +1308,18 @@ def test_entry_followup_uses_prior_report_and_waits_for_confirmation(
     first_result = Future()
     first_result.set_result({
         "is_personal_health_report": False,
+        "record_type": "none",
         "date_phrase": None,
         "entry_text": None,
+        "fields": None,
     })
     followup_result = Future()
     followup_result.set_result({
         "is_personal_health_report": True,
+        "record_type": "journal_entry",
         "date_phrase": "6 December 2026",
         "entry_text": report,
+        "fields": None,
     })
     results = [first_result, followup_result]
     submitted = []
@@ -1206,6 +1341,7 @@ def test_entry_followup_uses_prior_report_and_waits_for_confirmation(
     store = journal_store.JournalStore()
 
     assert pending["status"] == "proposal"
+    assert pending["record_type"] == "journal_entry"
     assert pending["original_text"] == report
     assert submitted[1][0] == "Make this as an entry."
     assert [message["content"] for message in submitted[1][1]] == [
@@ -1236,8 +1372,10 @@ def test_retrospective_question_does_not_create_an_entry_proposal(
     future = Future()
     future.set_result({
         "is_personal_health_report": False,
+        "record_type": "none",
         "date_phrase": None,
         "entry_text": None,
+        "fields": None,
     })
     submitted = []
     monkeypatch.setattr(
@@ -1271,8 +1409,10 @@ def test_pending_proposal_is_not_overwritten_and_new_message_is_kept(
     future = Future()
     future.set_result({
         "is_personal_health_report": True,
+        "record_type": "journal_entry",
         "date_phrase": "this morning",
         "entry_text": "I had a severe headache this morning.",
+        "fields": None,
     })
     submitted = []
     monkeypatch.setattr(
@@ -1322,8 +1462,10 @@ def test_journal_entry_save_automatically_rebuilds_index_and_preserves_chat(
     future = Future()
     future.set_result({
         "is_personal_health_report": True,
+        "record_type": "journal_entry",
         "date_phrase": "this morning",
         "entry_text": "I had a severe headache this morning.",
+        "fields": None,
     })
     monkeypatch.setattr(
         chat,
@@ -1587,3 +1729,433 @@ def test_conversation_change_blocks_pending_journal_entry_save(
     ]
     assert app.button(key=f"save_journal_entry_{pending['token']}").disabled
     assert any("conversation changed" in element.value for element in app.warning)
+
+
+def test_appointment_proposal_confirms_edits_saves_to_medical_records_and_indexes(
+    tmp_path, monkeypatch
+):
+    message = "I saw Dr. Patel at City Clinic on 2026-04-10 for fatigue."
+    future = Future()
+    future.set_result({
+        "is_personal_health_report": True,
+        "record_type": "appointment",
+        "date_phrase": "2026-04-10",
+        "entry_text": message,
+        "fields": {
+            "source": "City Clinic",
+            "reason": "Fatigue",
+            "findings": "",
+            "plan_or_recommendation": "",
+            "limitations_or_uncertainty": "",
+            "notes": "",
+        },
+    })
+    monkeypatch.setattr(
+        chat,
+        "submit_personal_health_classification",
+        lambda text, llm_fn, conversation_history=None: future,
+    )
+    app, retriever_calls = _chat_enabled_app(tmp_path, monkeypatch)
+
+    app.chat_input[0].set_value(message).run()
+    pending = app.session_state["pending_journal_entry"]
+    token = pending["token"]
+    assert pending["status"] == "proposal"
+    assert pending["record_type"] == "appointment"
+    assert any(
+        "Potential appointment / consultation" in item.value
+        for item in app.markdown
+    )
+
+    app.text_input(key=f"journal_entry_field_{token}_source").set_value(
+        "Dr. Patel, City Clinic"
+    ).run()
+    app.text_area(key=f"journal_entry_field_{token}_findings").set_value(
+        "Normal physical exam."
+    ).run()
+    app.text_area(
+        key=f"journal_entry_field_{token}_plan_or_recommendation"
+    ).set_value("Repeat blood work in 6 weeks.").run()
+    _navigate_to(app, "Timeline")
+    _navigate_to(app, "Search & Chat / Conversations")
+    assert (
+        app.text_input(key=f"journal_entry_field_{token}_source").value
+        == "Dr. Patel, City Clinic"
+    )
+
+    app.button(key=f"save_journal_entry_{token}").click().run()
+
+    assert not app.exception
+    assert "pending_journal_entry" not in app.session_state
+    store = journal_store.JournalStore()
+    journal_id = pending["journal_id"]
+    assert store.load_entries(journal_id)["text"].tolist() == [
+        "Synthetic sample entry"
+    ]
+    records = store.list_medical_records(journal_id)
+    assert len(records) == 1
+    assert records[0]["date"] == "2026-04-10"
+    assert records[0]["source"] == "Dr. Patel, City Clinic"
+    assert records[0]["reason"] == "Fatigue"
+    assert records[0]["findings"] == "Normal physical exam."
+    assert records[0]["plan_or_recommendation"] == "Repeat blood work in 6 weeks."
+    assert records[0]["record_origin"] == "manual"
+    indexed_docs = {doc["id"]: doc["text"] for doc in retriever_calls[-1]}
+    indexed_text = indexed_docs[f"M{records[0]['record_id']}"]
+    assert "Dr. Patel, City Clinic" in indexed_text
+    assert "Normal physical exam." in indexed_text
+
+
+def test_lab_result_proposal_confirms_edits_validates_and_indexes(
+    tmp_path, monkeypatch
+):
+    message = "My ferritin came back at 42 ng/mL on 2026-04-08."
+    future = Future()
+    future.set_result({
+        "is_personal_health_report": True,
+        "record_type": "lab_result",
+        "date_phrase": "2026-04-08",
+        "entry_text": message,
+        "fields": {
+            "test_name": "Ferritin",
+            "result": "42",
+            "unit": "ng/mL",
+            "reference_range": "15-150",
+            "notes": "",
+        },
+    })
+    monkeypatch.setattr(
+        chat,
+        "submit_personal_health_classification",
+        lambda text, llm_fn, conversation_history=None: future,
+    )
+    app, retriever_calls = _chat_enabled_app(tmp_path, monkeypatch)
+
+    app.chat_input[0].set_value(message).run()
+    pending = app.session_state["pending_journal_entry"]
+    token = pending["token"]
+    assert pending["record_type"] == "lab_result"
+    assert any("Potential lab result" in item.value for item in app.markdown)
+
+    # Clearing required test_name keeps the proposal open with an error.
+    app.text_input(key=f"journal_entry_field_{token}_test_name").set_value(
+        "   "
+    ).run()
+    app.button(key=f"save_journal_entry_{token}").click().run()
+    assert not app.exception
+    assert "pending_journal_entry" in app.session_state
+    assert any("Test name must not be empty" in item.value for item in app.error)
+
+    app.text_input(key=f"journal_entry_field_{token}_test_name").set_value(
+        "Serum Ferritin"
+    ).run()
+    app.text_area(key=f"journal_entry_field_{token}_notes").set_value(
+        "Fasting morning draw."
+    ).run()
+    app.button(key=f"save_journal_entry_{token}").click().run()
+
+    assert not app.exception
+    assert "pending_journal_entry" not in app.session_state
+    store = journal_store.JournalStore()
+    journal_id = pending["journal_id"]
+    assert store.load_entries(journal_id)["text"].tolist() == [
+        "Synthetic sample entry"
+    ]
+    records = store.list_medical_records(journal_id)
+    assert len(records) == 1
+    assert records[0]["date"] == "2026-04-08"
+    assert records[0]["test_name"] == "Serum Ferritin"
+    assert records[0]["result"] == "42"
+    assert records[0]["unit"] == "ng/mL"
+    assert records[0]["reference_range"] == "15-150"
+    assert records[0]["notes"] == "Fasting morning draw."
+    indexed_docs = {doc["id"]: doc["text"] for doc in retriever_calls[-1]}
+    indexed_text = indexed_docs[f"M{records[0]['record_id']}"]
+    assert "Serum Ferritin" in indexed_text
+    assert "Fasting morning draw." in indexed_text
+
+
+def test_medication_proposal_confirms_edits_validates_isolates_and_indexes(
+    tmp_path, monkeypatch
+):
+    message = "I started magnesium 200 mg nightly on 2026-04-09."
+    future = Future()
+    future.set_result({
+        "is_personal_health_report": True,
+        "record_type": "medication",
+        "date_phrase": "2026-04-09",
+        "entry_text": message,
+        "fields": {
+            "medication_name": "Magnesium",
+            "dose": "200 mg",
+            "frequency": "nightly",
+            "status": "started",
+            "notes": "",
+        },
+    })
+    monkeypatch.setattr(
+        chat,
+        "submit_personal_health_classification",
+        lambda text, llm_fn, conversation_history=None: future,
+    )
+    app, retriever_calls = _chat_enabled_app(tmp_path, monkeypatch)
+    other_journal = journal_store.JournalStore().create_journal("Other journal")
+
+    app.chat_input[0].set_value(message).run()
+    pending = app.session_state["pending_journal_entry"]
+    token = pending["token"]
+    assert pending["record_type"] == "medication"
+    assert any(
+        "Potential medication history" in item.value for item in app.markdown
+    )
+
+    app.text_input(
+        key=f"journal_entry_field_{token}_medication_name"
+    ).set_value("").run()
+    app.button(key=f"save_journal_entry_{token}").click().run()
+    assert "pending_journal_entry" in app.session_state
+    assert any(
+        "Medication name must not be empty" in item.value for item in app.error
+    )
+
+    app.text_input(
+        key=f"journal_entry_field_{token}_medication_name"
+    ).set_value("Magnesium glycinate").run()
+    app.text_area(key=f"journal_entry_field_{token}_notes").set_value(
+        "Taken before sleep."
+    ).run()
+    app.button(key=f"save_journal_entry_{token}").click().run()
+
+    assert not app.exception
+    assert "pending_journal_entry" not in app.session_state
+    store = journal_store.JournalStore()
+    journal_id = pending["journal_id"]
+    assert store.load_entries(journal_id)["text"].tolist() == [
+        "Synthetic sample entry"
+    ]
+    meds = store.list_medications(journal_id)
+    assert len(meds) == 1
+    assert meds[0]["date"] == "2026-04-09"
+    assert meds[0]["medication_name"] == "Magnesium glycinate"
+    assert meds[0]["dose"] == "200 mg"
+    assert meds[0]["frequency"] == "nightly"
+    assert meds[0]["status"] == "started"
+    assert meds[0]["notes"] == "Taken before sleep."
+    assert store.list_medications(other_journal["journal_id"]) == []
+
+    indexed_docs = {doc["id"]: doc["text"] for doc in retriever_calls[-1]}
+    indexed_text = indexed_docs[f"MED{meds[0]['medication_id']}"]
+    assert "Magnesium glycinate" in indexed_text
+    assert "Taken before sleep." in indexed_text
+
+    other_med = store.add_medication_record(
+        other_journal["journal_id"],
+        "2026-04-10",
+        "Vitamin D3",
+        dose="1000 IU",
+    )
+
+    # Switching to the other journal must not include the first journal's medication.
+    _navigate_to(app, "Journal")
+    calls_before_switch = len(retriever_calls)
+    app.selectbox(key="journal_selector").select(
+        other_journal["journal_id"]
+    ).run()
+    assert len(retriever_calls) > calls_before_switch
+    other_indexed_ids = {doc["id"] for doc in retriever_calls[-1]}
+    assert f"MED{other_med['medication_id']}" in other_indexed_ids
+    assert f"MED{meds[0]['medication_id']}" not in other_indexed_ids
+
+
+def test_structured_proposal_respects_cancel_and_context_lock(
+    tmp_path, monkeypatch
+):
+    message = "I started vitamin D 1000 IU today."
+    future = Future()
+    future.set_result({
+        "is_personal_health_report": True,
+        "record_type": "medication",
+        "date_phrase": "today",
+        "entry_text": message,
+        "fields": {
+            "medication_name": "Vitamin D",
+            "dose": "1000 IU",
+            "frequency": "daily",
+            "status": "started",
+            "notes": "",
+        },
+    })
+    monkeypatch.setattr(
+        chat,
+        "submit_personal_health_classification",
+        lambda text, llm_fn, conversation_history=None: future,
+    )
+    app, _ = _chat_enabled_app(tmp_path, monkeypatch)
+    app.chat_input[0].set_value(message).run()
+    pending = app.session_state["pending_journal_entry"]
+    token = pending["token"]
+    journal_id = pending["journal_id"]
+
+    app.button(key="new_conversation").click().run()
+    assert app.button(key=f"save_journal_entry_{token}").disabled
+
+    app.button(key=f"cancel_journal_entry_{token}").click().run()
+    assert "pending_journal_entry" not in app.session_state
+    assert journal_store.JournalStore().list_medications(journal_id) == []
+
+
+def test_conversation_messages_group_into_daily_expanders_with_today_expanded(
+    tmp_path, monkeypatch
+):
+    _configure_app_paths(tmp_path, monkeypatch)
+    store = journal_store.JournalStore()
+    first = store.create_journal("First journal")
+    second = store.create_journal("Second journal")
+
+    first_convo = conversation_store.create_conversation(first["journal_id"])
+    second_convo = conversation_store.create_conversation(second["journal_id"])
+    conversation_store.append_message(
+        second_convo["id"],
+        "user",
+        "Private second-journal message",
+    )
+
+    today = date.today()
+    older_day = today - timedelta(days=2)
+    older_noon_utc = (
+        datetime(older_day.year, older_day.month, older_day.day, 12, 0)
+        .astimezone()
+        .astimezone(timezone.utc)
+        .isoformat()
+    )
+
+    with store._connection() as connection:
+        connection.executemany(
+            """
+            INSERT INTO conversation_messages (
+                conversation_id, position, role, content, source_ids_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    first_convo["id"],
+                    0,
+                    "user",
+                    "Historical untimestamped note",
+                    "[]",
+                    None,
+                ),
+                (
+                    first_convo["id"],
+                    1,
+                    "user",
+                    "Older question",
+                    "[]",
+                    older_noon_utc,
+                ),
+                (
+                    first_convo["id"],
+                    2,
+                    "assistant",
+                    "Older answer",
+                    '["N001"]',
+                    older_noon_utc,
+                ),
+            ],
+        )
+
+    conversation_store.append_message(
+        first_convo["id"],
+        "user",
+        "Today question",
+    )
+    conversation_store.append_message(
+        first_convo["id"],
+        "assistant",
+        "Today answer",
+        source_ids=["N002"],
+    )
+
+    monkeypatch.setattr(retrieve, "index_status", lambda *args, **kwargs: "ready")
+
+    class ReadyRetriever:
+        def __init__(self, docs, cache_dir=None, journal_id=None):
+            self.emb = SimpleNamespace(
+                cache_path=retrieve.index_cache_path(
+                    docs,
+                    journal_id=journal_id,
+                    cache_dir=cache_dir,
+                )
+            )
+
+        def search(self, query, method, k):
+            return []
+
+    monkeypatch.setattr(retrieve, "Retriever", ReadyRetriever)
+    monkeypatch.setattr(
+        chat.JournalChat,
+        "ask",
+        lambda self, question: ("New today answer", ["N003"]),
+    )
+    future = Future()
+    future.set_result({
+        "is_personal_health_report": False,
+        "record_type": "none",
+        "date_phrase": None,
+        "entry_text": None,
+        "fields": None,
+    })
+    monkeypatch.setattr(
+        chat,
+        "submit_personal_health_classification",
+        lambda text, llm_fn, conversation_history=None: future,
+    )
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run()
+    app.selectbox(key="journal_selector").select(first["journal_id"]).run()
+
+    expanders_by_label = {item.label: item for item in app.expander}
+    earlier_label = "Earlier messages (1 message)"
+    older_label = f"{older_day.isoformat()} (2 messages)"
+    today_label = f"{today.isoformat()} · Today (2 messages)"
+    assert list(expanders_by_label) == [
+        earlier_label,
+        older_label,
+        today_label,
+    ]
+    assert expanders_by_label[earlier_label].proto.expanded is False
+    assert expanders_by_label[older_label].proto.expanded is False
+    assert expanders_by_label[today_label].proto.expanded is True
+
+    rendered_chat = [
+        item.markdown[0].value
+        for item in app.chat_message
+        if item.markdown
+    ]
+    assert rendered_chat == [
+        "Historical untimestamped note",
+        "Older question",
+        "Older answer",
+        "Today question",
+        "Today answer",
+    ]
+    assert any("Sources: N001" in item.value for item in app.caption)
+    assert any("Sources: N002" in item.value for item in app.caption)
+    assert not any(
+        "Private second-journal message" in text for text in rendered_chat
+    )
+
+    app.chat_input[0].set_value("Another question today").run()
+    updated_expanders = {item.label: item for item in app.expander}
+    updated_today_label = f"{today.isoformat()} · Today (4 messages)"
+    assert updated_today_label in updated_expanders
+    assert updated_expanders[updated_today_label].proto.expanded is True
+    assert any("Sources: N003" in item.value for item in app.caption)
+
+    app.selectbox(key="journal_selector").select(second["journal_id"]).run()
+    second_rendered = [
+        item.markdown[0].value
+        for item in app.chat_message
+        if item.markdown
+    ]
+    assert second_rendered == ["Private second-journal message"]

@@ -109,8 +109,9 @@ def _ensure_store(store_dir=None):
                 connection.executemany(
                     """
                     INSERT INTO conversation_messages (
-                        conversation_id, position, role, content, source_ids_json
-                    ) VALUES (?, ?, ?, ?, ?)
+                        conversation_id, position, role, content,
+                        source_ids_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -119,6 +120,11 @@ def _ensure_store(store_dir=None):
                             message["role"],
                             message["content"],
                             json.dumps(message.get("source_ids", [])),
+                            (
+                                message.get("created_at")
+                                if isinstance(message.get("created_at"), str)
+                                else None
+                            ),
                         )
                         for position, message in enumerate(conversation["messages"])
                     ],
@@ -194,10 +200,11 @@ def get_conversation(conversation_id, store_dir=None):
                 "role": message["role"],
                 "content": message["content"],
                 "source_ids": json.loads(message["source_ids_json"]),
+                "created_at": message["created_at"],
             }
             for message in connection.execute(
                 """
-                SELECT role, content, source_ids_json
+                SELECT role, content, source_ids_json, created_at
                 FROM conversation_messages
                 WHERE conversation_id = ?
                 ORDER BY position
@@ -278,11 +285,12 @@ def append_message(conversation_id, role, content, source_ids=None, store_dir=No
             """,
             (conversation_id,),
         ).fetchone()[0]
+        timestamp = datetime.now(timezone.utc).isoformat()
         connection.execute(
             """
             INSERT INTO conversation_messages (
-                conversation_id, position, role, content, source_ids_json
-            ) VALUES (?, ?, ?, ?, ?)
+                conversation_id, position, role, content, source_ids_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 conversation_id,
@@ -290,20 +298,20 @@ def append_message(conversation_id, role, content, source_ids=None, store_dir=No
                 role,
                 content,
                 json.dumps(source_ids or []),
+                timestamp,
             ),
         )
         title = conversation["title"]
         if role == "user" and title == "New conversation":
             normalized = " ".join(content.split())
             title = normalized if len(normalized) <= 60 else normalized[:57] + "..."
-        updated_at = datetime.now(timezone.utc).isoformat()
         connection.execute(
             """
             UPDATE conversations
             SET title = ?, updated_at = ?
             WHERE conversation_id = ?
             """,
-            (title, updated_at, conversation_id),
+            (title, timestamp, conversation_id),
         )
         connection.commit()
     except Exception:

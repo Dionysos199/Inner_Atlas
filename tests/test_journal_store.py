@@ -769,3 +769,92 @@ def test_existing_medical_records_migrate_for_manual_record_fields(tmp_path):
     assert record["record_origin"] == "imported"
     assert record["test_name"] == ""
     assert record["result"] == ""
+
+
+def test_appointment_record_persists_in_medical_records_and_isolates_journals(
+    tmp_path,
+):
+    store = _store(tmp_path)
+    first = store.create_journal("First")
+    second = store.create_journal("Second")
+
+    with pytest.raises(ValueError, match="Appointment details must not be empty"):
+        store.add_appointment_record(first["journal_id"], "2026-04-10")
+
+    created = store.add_appointment_record(
+        first["journal_id"],
+        "2026-04-10",
+        source="Dr. Patel, Endocrinology",
+        reason="Fatigue follow-up",
+        findings="Thyroid exam unremarkable.",
+        plan_or_recommendation="Repeat TSH in 6 weeks.",
+        limitations_or_uncertainty="Pending lab panel.",
+        notes="Asked about morning dizziness.",
+    )
+    reopened = journal_store.JournalStore(store.store_path)
+
+    first_records = reopened.list_medical_records(first["journal_id"])
+    assert len(first_records) == 1
+    assert first_records[0]["record_id"] == created["record_id"]
+    assert first_records[0]["record_origin"] == "manual"
+    assert first_records[0]["source"] == "Dr. Patel, Endocrinology"
+    assert first_records[0]["reason"] == "Fatigue follow-up"
+    assert first_records[0]["findings"] == "Thyroid exam unremarkable."
+    assert first_records[0]["plan_or_recommendation"] == "Repeat TSH in 6 weeks."
+    assert first_records[0]["limitations_or_uncertainty"] == "Pending lab panel."
+    assert first_records[0]["notes"] == "Asked about morning dizziness."
+    assert reopened.list_medical_records(second["journal_id"]) == []
+
+
+def test_medication_record_crud_and_journal_isolation(tmp_path):
+    store = _store(tmp_path)
+    first = store.create_journal("First")
+    second = store.create_journal("Second")
+
+    with pytest.raises(ValueError, match="Medication name must not be empty"):
+        store.add_medication_record(first["journal_id"], "2026-04-11", "   ")
+
+    first_med = store.add_medication_record(
+        first["journal_id"],
+        date(2026, 4, 11),
+        "Magnesium glycinate",
+        dose="200 mg",
+        frequency="once nightly",
+        status="started",
+        notes="For sleep quality.",
+    )
+    second_med = store.add_medication_record(
+        second["journal_id"],
+        "2026-04-12",
+        "Vitamin D3",
+        dose="1000 IU",
+    )
+
+    reopened = journal_store.JournalStore(store.store_path)
+    assert reopened.list_medications(first["journal_id"]) == [first_med]
+    assert reopened.list_medications(second["journal_id"]) == [second_med]
+    assert reopened.remove_medication_record(
+        second["journal_id"], first_med["medication_id"]
+    ) is False
+    assert reopened.remove_medication_record(
+        first["journal_id"], first_med["medication_id"]
+    ) is True
+    assert reopened.list_medications(first["journal_id"]) == []
+    assert reopened.list_medications(second["journal_id"]) == [second_med]
+
+
+def test_existing_database_adds_medications_table_without_losing_data(tmp_path):
+    store = _store(tmp_path)
+    journal = store.create_journal("Existing")
+    store.append_entry(journal["journal_id"], "2026-01-05", "Sample entry")
+    with store._connection() as connection:
+        connection.execute("DROP TABLE medications")
+
+    migrated = journal_store.JournalStore(store.store_path)
+    assert migrated.load_entries(journal["journal_id"])["text"].tolist() == [
+        "Sample entry"
+    ]
+    created = migrated.add_medication_record(
+        journal["journal_id"], "2026-01-06", "Ibuprofen", dose="400 mg"
+    )
+    assert migrated.list_medications(journal["journal_id"]) == [created]

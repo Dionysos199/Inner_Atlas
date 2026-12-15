@@ -120,6 +120,24 @@ CREATE INDEX IF NOT EXISTS idx_sources_journal_filename
 CREATE INDEX IF NOT EXISTS idx_sources_journal_checksum
     ON sources(journal_id, checksum);
 
+CREATE TABLE IF NOT EXISTS medications (
+    medication_id TEXT PRIMARY KEY CHECK (length(medication_id) > 0),
+    journal_id TEXT NOT NULL,
+    date TEXT NOT NULL CHECK (date(date) IS NOT NULL),
+    medication_name TEXT NOT NULL CHECK (length(trim(medication_name)) > 0),
+    dose TEXT NOT NULL DEFAULT '',
+    frequency TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (journal_id)
+        REFERENCES journals(journal_id) ON UPDATE CASCADE ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_medications_journal_date
+    ON medications(journal_id, date);
+
 CREATE TABLE IF NOT EXISTS app_settings (
     setting_key TEXT PRIMARY KEY,
     setting_value TEXT NOT NULL
@@ -145,6 +163,7 @@ CREATE TABLE IF NOT EXISTS conversation_messages (
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     content TEXT NOT NULL CHECK (length(trim(content)) > 0),
     source_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT,
     UNIQUE (conversation_id, position),
     FOREIGN KEY (conversation_id)
         REFERENCES conversations(conversation_id) ON DELETE CASCADE
@@ -368,6 +387,7 @@ class JournalStore:
         with self._connection() as connection:
             connection.executescript(_SCHEMA)
         self._ensure_manual_medical_record_schema()
+        self._ensure_conversation_messages_schema()
 
     def _connect(self):
         connection = sqlite3.connect(self.store_path, timeout=30)
@@ -383,6 +403,20 @@ class JournalStore:
                 yield connection
         finally:
             connection.close()
+
+    def _ensure_conversation_messages_schema(self):
+        with self._connection() as connection:
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(conversation_messages)"
+                )
+            }
+            if "created_at" in columns:
+                return
+            connection.execute(
+                "ALTER TABLE conversation_messages ADD COLUMN created_at TEXT"
+            )
 
     def _ensure_manual_medical_record_schema(self):
         required_columns = {
@@ -903,50 +937,54 @@ class JournalStore:
             )
         return records
 
-    def add_medical_test_record(
-        self,
-        journal_id,
-        record_date,
-        test_name,
-        result="",
-        unit="",
-        reference_range="",
-        notes="",
-    ):
-        """Create a manual lab result or diagnostic-test record."""
+    @staticmethod
+    def _normalize_iso_date(record_date, label):
         if isinstance(record_date, datetime):
             record_date = record_date.date()
         elif isinstance(record_date, str):
             try:
                 record_date = Date.fromisoformat(record_date)
             except ValueError as exc:
-                raise ValueError("Medical test date must be an ISO date.") from exc
+                raise ValueError(f"{label} must be an ISO date.") from exc
         if not isinstance(record_date, Date):
-            raise ValueError("Medical test date must be a date or ISO date string.")
-        if not isinstance(test_name, str) or not test_name.strip():
-            raise ValueError("Test name must not be empty.")
+            raise ValueError(f"{label} must be a date or ISO date string.")
+        return record_date
 
-        values = {}
-        for field_name, value in (
-            ("result", result),
-            ("unit", unit),
-            ("reference_range", reference_range),
-            ("notes", notes),
-        ):
+    @staticmethod
+    def _normalize_optional_strings(fields):
+        normalized = {}
+        for field_name, value in fields:
             if value is None:
                 value = ""
             if not isinstance(value, str):
                 raise TypeError(f"{field_name} must be a string.")
-            values[field_name] = value.strip()
+            normalized[field_name] = value.strip()
+        return normalized
 
+    def _insert_manual_medical_record(self, journal_id, record_date, fields):
         timestamp = _now()
         record = {
             "record_id": uuid.uuid4().hex,
             "journal_id": journal_id,
+            "source_id": None,
+            "source_row": None,
             "date": record_date.isoformat(),
-            "test_name": test_name.strip(),
-            **values,
+            "source": fields.get("source", ""),
+            "reason": fields.get("reason", ""),
+            "findings": fields.get("findings", ""),
+            "plan_or_recommendation": fields.get("plan_or_recommendation", ""),
+            "limitations_or_uncertainty": fields.get(
+                "limitations_or_uncertainty", ""
+            ),
             "imported_at": timestamp,
+            "test_name": fields.get("test_name", ""),
+            "result": fields.get("result", ""),
+            "unit": fields.get("unit", ""),
+            "reference_range": fields.get("reference_range", ""),
+            "notes": fields.get("notes", ""),
+            "original_filename": None,
+            "record_origin": "manual",
+            "additional_fields": {},
         }
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -962,12 +1000,17 @@ class JournalStore:
                         reason, findings, plan_or_recommendation,
                         limitations_or_uncertainty, additional_fields_json,
                         imported_at, test_name, result, unit, reference_range, notes
-                    ) VALUES (?, ?, NULL, NULL, ?, '', '', '', '', '', '{}', ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record["record_id"],
                         journal_id,
                         record["date"],
+                        record["source"],
+                        record["reason"],
+                        record["findings"],
+                        record["plan_or_recommendation"],
+                        record["limitations_or_uncertainty"],
                         timestamp,
                         record["test_name"],
                         record["result"],
@@ -984,17 +1027,178 @@ class JournalStore:
             except Exception:
                 connection.rollback()
                 raise
-        record["source_id"] = None
-        record["source_row"] = None
-        record["source"] = ""
-        record["reason"] = ""
-        record["findings"] = ""
-        record["plan_or_recommendation"] = ""
-        record["limitations_or_uncertainty"] = ""
-        record["original_filename"] = None
-        record["record_origin"] = "manual"
-        record["additional_fields"] = {}
         return record
+
+    def add_medical_test_record(
+        self,
+        journal_id,
+        record_date,
+        test_name,
+        result="",
+        unit="",
+        reference_range="",
+        notes="",
+    ):
+        """Create a manual lab result or diagnostic-test record."""
+        normalized_date = self._normalize_iso_date(record_date, "Medical test date")
+        if not isinstance(test_name, str) or not test_name.strip():
+            raise ValueError("Test name must not be empty.")
+        values = self._normalize_optional_strings(
+            (
+                ("result", result),
+                ("unit", unit),
+                ("reference_range", reference_range),
+                ("notes", notes),
+            )
+        )
+        values["test_name"] = test_name.strip()
+        return self._insert_manual_medical_record(
+            journal_id, normalized_date, values
+        )
+
+    def add_appointment_record(
+        self,
+        journal_id,
+        record_date,
+        source="",
+        reason="",
+        findings="",
+        plan_or_recommendation="",
+        limitations_or_uncertainty="",
+        notes="",
+    ):
+        """Create a manual appointment or consultation record in medical_records."""
+        normalized_date = self._normalize_iso_date(record_date, "Appointment date")
+        values = self._normalize_optional_strings(
+            (
+                ("source", source),
+                ("reason", reason),
+                ("findings", findings),
+                ("plan_or_recommendation", plan_or_recommendation),
+                ("limitations_or_uncertainty", limitations_or_uncertainty),
+                ("notes", notes),
+            )
+        )
+        if not any(values.values()):
+            raise ValueError("Appointment details must not be empty.")
+        return self._insert_manual_medical_record(
+            journal_id, normalized_date, values
+        )
+
+    def add_medication_record(
+        self,
+        journal_id,
+        record_date,
+        medication_name,
+        dose="",
+        frequency="",
+        status="",
+        notes="",
+    ):
+        """Create a medication history record for one journal."""
+        normalized_date = self._normalize_iso_date(record_date, "Medication date")
+        if not isinstance(medication_name, str) or not medication_name.strip():
+            raise ValueError("Medication name must not be empty.")
+        values = self._normalize_optional_strings(
+            (
+                ("dose", dose),
+                ("frequency", frequency),
+                ("status", status),
+                ("notes", notes),
+            )
+        )
+        timestamp = _now()
+        record = {
+            "medication_id": uuid.uuid4().hex,
+            "journal_id": journal_id,
+            "date": normalized_date.isoformat(),
+            "medication_name": medication_name.strip(),
+            **values,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        }
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+                ).fetchone() is None:
+                    raise ValueError(f"Journal not found: {journal_id}")
+                connection.execute(
+                    """
+                    INSERT INTO medications (
+                        medication_id, journal_id, date, medication_name,
+                        dose, frequency, status, notes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["medication_id"],
+                        journal_id,
+                        record["date"],
+                        record["medication_name"],
+                        record["dose"],
+                        record["frequency"],
+                        record["status"],
+                        record["notes"],
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                connection.execute(
+                    "UPDATE journals SET updated_at = ? WHERE journal_id = ?",
+                    (timestamp, journal_id),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return record
+
+    def list_medications(self, journal_id):
+        """Return medication history records belonging to one journal."""
+        with self._connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+            ).fetchone() is None:
+                raise ValueError(f"Journal not found: {journal_id}")
+            rows = connection.execute(
+                """
+                SELECT medication_id, journal_id, date, medication_name,
+                       dose, frequency, status, notes, created_at, updated_at
+                FROM medications
+                WHERE journal_id = ?
+                ORDER BY date, created_at, medication_id
+                """,
+                (journal_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def remove_medication_record(self, journal_id, medication_id):
+        """Remove one medication record without affecting its journal's other records."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM journals WHERE journal_id = ?", (journal_id,)
+                ).fetchone() is None:
+                    raise ValueError(f"Journal not found: {journal_id}")
+                cursor = connection.execute(
+                    """
+                    DELETE FROM medications
+                    WHERE journal_id = ? AND medication_id = ?
+                    """,
+                    (journal_id, medication_id),
+                )
+                if cursor.rowcount:
+                    connection.execute(
+                        "UPDATE journals SET updated_at = ? WHERE journal_id = ?",
+                        (_now(), journal_id),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return cursor.rowcount > 0
 
     def remove_medical_record(self, journal_id, record_id):
         """Remove one medical record without affecting its journal's other records."""

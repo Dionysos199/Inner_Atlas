@@ -19,14 +19,89 @@ _CLASSIFIER_EXECUTOR = ThreadPoolExecutor(
 )
 _CLASSIFICATION_TIMEOUT_SECONDS = 30
 
+RECORD_TYPES = (
+    "none",
+    "journal_entry",
+    "appointment",
+    "lab_result",
+    "medication",
+)
+
+RECORD_FIELD_NAMES = {
+    "appointment": (
+        "source",
+        "reason",
+        "findings",
+        "plan_or_recommendation",
+        "limitations_or_uncertainty",
+        "notes",
+    ),
+    "lab_result": (
+        "test_name",
+        "result",
+        "unit",
+        "reference_range",
+        "notes",
+    ),
+    "medication": (
+        "medication_name",
+        "dose",
+        "frequency",
+        "status",
+        "notes",
+    ),
+}
+
+_EXCLUSIVE_FIELD_GROUPS = {
+    "appointment": {
+        "source",
+        "reason",
+        "findings",
+        "plan_or_recommendation",
+        "limitations_or_uncertainty",
+    },
+    "lab_result": {"test_name", "result", "unit", "reference_range"},
+    "medication": {"medication_name", "dose", "frequency", "status"},
+}
+
 _JOURNAL_CLASSIFICATION_SCHEMA = {
     "type": "object",
     "properties": {
         "is_personal_health_report": {"type": "boolean"},
+        "record_type": {
+            "type": "string",
+            "enum": list(RECORD_TYPES),
+        },
         "date_phrase": {"type": ["string", "null"]},
         "entry_text": {"type": ["string", "null"]},
+        "fields": {
+            "type": ["object", "null"],
+            "properties": {
+                "source": {"type": ["string", "null"]},
+                "reason": {"type": ["string", "null"]},
+                "findings": {"type": ["string", "null"]},
+                "plan_or_recommendation": {"type": ["string", "null"]},
+                "limitations_or_uncertainty": {"type": ["string", "null"]},
+                "test_name": {"type": ["string", "null"]},
+                "result": {"type": ["string", "null"]},
+                "unit": {"type": ["string", "null"]},
+                "reference_range": {"type": ["string", "null"]},
+                "medication_name": {"type": ["string", "null"]},
+                "dose": {"type": ["string", "null"]},
+                "frequency": {"type": ["string", "null"]},
+                "status": {"type": ["string", "null"]},
+                "notes": {"type": ["string", "null"]},
+            },
+            "additionalProperties": False,
+        },
     },
-    "required": ["is_personal_health_report", "date_phrase", "entry_text"],
+    "required": [
+        "is_personal_health_report",
+        "record_type",
+        "date_phrase",
+        "entry_text",
+        "fields",
+    ],
     "additionalProperties": False,
 }
 
@@ -42,10 +117,65 @@ Never use assistant text as evidence or add details. Return null if no exact use
 message can be selected.
 For date_phrase, copy one exact date or relative-date phrase from entry_text, or
 return null if none is present. Never normalize, infer, or invent a date.
+
+Set record_type to:
+- "none" when is_personal_health_report is false.
+- "appointment" only when entry_text clearly describes one appointment, visit, or consultation.
+- "lab_result" only when entry_text clearly describes one lab test, biomarker measurement, or diagnostic test result.
+- "medication" only when entry_text clearly describes taking, starting, changing, or stopping a medication or supplement.
+- "journal_entry" for general symptoms or health observations, or whenever the record type is ambiguous or mixes multiple record types (e.g., symptoms, an appointment, and a medication together).
+
+For fields:
+- Return null when record_type is "none" or "journal_entry".
+- For "appointment", return an object using only keys from source, reason, findings, plan_or_recommendation, limitations_or_uncertainty, notes.
+- For "lab_result", return an object using only keys from test_name, result, unit, reference_range, notes.
+- For "medication", return an object using only keys from medication_name, dose, frequency, status, notes.
+- Extract field values strictly from entry_text; use null for any field not stated. Never invent details or use assistant text.
+
 Return only a JSON object with exactly these keys:
 - is_personal_health_report: boolean
+- record_type: "none" | "journal_entry" | "appointment" | "lab_result" | "medication"
 - date_phrase: string or null
-- entry_text: string or null"""
+- entry_text: string or null
+- fields: object or null"""
+
+
+def _normalize_structured_fields(record_type, raw_fields):
+    """Validate and normalize extracted fields, falling back to journal_entry if mixed or empty."""
+    if raw_fields is None:
+        return "journal_entry", None
+    if not isinstance(raw_fields, dict):
+        raise ValueError("The classifier returned invalid structured fields.")
+
+    allowed_keys = RECORD_FIELD_NAMES[record_type]
+    non_empty_exclusive_groups = [
+        group_name
+        for group_name, group_keys in _EXCLUSIVE_FIELD_GROUPS.items()
+        if any(
+            isinstance(raw_fields.get(key), str) and raw_fields.get(key).strip()
+            for key in group_keys
+        )
+    ]
+    if len(non_empty_exclusive_groups) > 1 or (
+        non_empty_exclusive_groups and non_empty_exclusive_groups != [record_type]
+    ):
+        return "journal_entry", None
+
+    normalized = {}
+    for key in allowed_keys:
+        value = raw_fields.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError("The classifier returned a non-string structured field.")
+        normalized[key] = value.strip() if isinstance(value, str) else ""
+
+    if record_type == "lab_result" and not normalized["test_name"]:
+        return "journal_entry", None
+    if record_type == "medication" and not normalized["medication_name"]:
+        return "journal_entry", None
+    if record_type == "appointment" and not any(normalized.values()):
+        return "journal_entry", None
+
+    return record_type, normalized
 
 
 def classify_personal_health_report(text, llm_fn=None, conversation_history=None):
@@ -79,14 +209,18 @@ def classify_personal_health_report(text, llm_fn=None, conversation_history=None
         result = json.loads(raw)
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValueError("The classifier did not return valid JSON.") from exc
+    expected_keys = {
+        "is_personal_health_report",
+        "record_type",
+        "date_phrase",
+        "entry_text",
+        "fields",
+    }
     if (
         not isinstance(result, dict)
-        or set(result) != {
-            "is_personal_health_report",
-            "date_phrase",
-            "entry_text",
-        }
+        or set(result) != expected_keys
         or not isinstance(result.get("is_personal_health_report"), bool)
+        or result.get("record_type") not in RECORD_TYPES
         or (
             result.get("date_phrase") is not None
             and not isinstance(result.get("date_phrase"), str)
@@ -98,25 +232,47 @@ def classify_personal_health_report(text, llm_fn=None, conversation_history=None
     ):
         raise ValueError("The classifier returned an invalid result.")
 
+    is_report = result["is_personal_health_report"]
+    record_type = result["record_type"]
     entry_text = result["entry_text"]
+    raw_fields = result["fields"]
     user_messages = [
         message["content"]
         for message in history
         if message["role"] == "user"
     ] + [text]
-    if result["is_personal_health_report"]:
+    if is_report:
         if not entry_text or entry_text not in user_messages:
             raise ValueError("The classifier returned ungrounded entry text.")
-    elif entry_text is not None:
-        raise ValueError("The classifier returned entry text for a non-report.")
+        if record_type == "none":
+            record_type = "journal_entry"
+    else:
+        if entry_text is not None:
+            raise ValueError("The classifier returned entry text for a non-report.")
+        if record_type != "none":
+            raise ValueError("The classifier returned a record type for a non-report.")
+        if raw_fields is not None:
+            raise ValueError("The classifier returned fields for a non-report.")
 
     date_phrase = result["date_phrase"]
     if not date_phrase or not entry_text or date_phrase not in entry_text:
         date_phrase = None
+
+    if not is_report:
+        fields = None
+    elif record_type == "journal_entry":
+        if raw_fields is not None and not isinstance(raw_fields, dict):
+            raise ValueError("The classifier returned invalid structured fields.")
+        fields = None
+    else:
+        record_type, fields = _normalize_structured_fields(record_type, raw_fields)
+
     return {
-        "is_personal_health_report": result["is_personal_health_report"],
+        "is_personal_health_report": is_report,
+        "record_type": record_type,
         "date_phrase": date_phrase,
         "entry_text": entry_text,
+        "fields": fields,
     }
 
 
