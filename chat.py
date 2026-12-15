@@ -4,11 +4,13 @@ Same idea as the course notebook's ContextChatEngine (retriever + memory + promp
 + LLM), written out step by step so each stage can be measured, and pointed at a
 local Ollama model instead of a cloud API.
 """
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import json
 import uuid
 
+import evidence
 import llm as llm_module
 import timeline
 
@@ -372,6 +374,28 @@ SEARCH_JOURNAL_TOOL = {
     },
 }
 
+GET_EVIDENCE_DETAILS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_evidence_details",
+        "description": (
+            "Return the complete structured details for an evidence ID returned by "
+            "search_journal during the current request."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "evidence_id": {
+                    "type": "string",
+                    "description": "An evidence ID returned by search_journal.",
+                },
+            },
+            "required": ["evidence_id"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 
 class JournalChat:
     def __init__(self, retriever, llm_fn=None, method="hybrid", k=5, memory_turns=4, condense=True):
@@ -511,6 +535,62 @@ class JournalChat:
         }
 
     @staticmethod
+    def _json_default(value):
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, Mapping):
+            return dict(value)
+        raise TypeError(
+            f"Object of type {type(value).__name__} is not JSON serializable."
+        )
+
+    def _execute_evidence_details(self, arguments, exposed_evidence_ids):
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object.")
+        evidence_id = arguments.get("evidence_id")
+        if (
+            not isinstance(evidence_id, str)
+            or not evidence_id
+            or evidence_id != evidence_id.strip()
+        ):
+            raise ValueError("get_evidence_details requires a non-empty evidence_id string.")
+
+        document = self.r.docs.get(evidence_id)
+        if document is None:
+            raise ValueError(f"Unknown evidence ID: {evidence_id}.")
+        if evidence_id not in exposed_evidence_ids:
+            raise ValueError(
+                f"Evidence ID {evidence_id} was not returned by search_journal "
+                "during this request."
+            )
+        item = document.get("evidence_item")
+        if not isinstance(item, evidence.EvidenceItem):
+            raise ValueError(f"Evidence details are unavailable for ID {evidence_id}.")
+
+        fields = (
+            "evidence_id",
+            "record_id",
+            "record_type",
+            "evidence_type",
+            "journal_id",
+            "event_date",
+            "source_id",
+            "source_text",
+            "structured_values",
+            "measurement",
+            "provenance",
+        )
+        result = {field: getattr(item, field) for field in fields}
+        return json.loads(
+            json.dumps(
+                result,
+                ensure_ascii=False,
+                default=self._json_default,
+                allow_nan=False,
+            )
+        )
+
+    @staticmethod
     def _normalize_tool_calls(tool_calls):
         if not isinstance(tool_calls, list):
             raise ValueError("The model returned malformed tool calls.")
@@ -554,10 +634,11 @@ class JournalChat:
 
         messages = self._messages(question)
         source_ids = []
+        exposed_evidence_ids = set()
         for _ in range(MAX_TOOL_ITERATIONS):
             response = self.llm(
                 messages,
-                tools=[SEARCH_JOURNAL_TOOL],
+                tools=[SEARCH_JOURNAL_TOOL, GET_EVIDENCE_DETAILS_TOOL],
                 tool_choice="auto",
                 return_response=True,
             )
@@ -587,8 +668,16 @@ class JournalChat:
             for tool_call in tool_calls:
                 tool_call_id = tool_call["id"]
                 function = tool_call["function"]
-                if function["name"] != "search_journal":
-                    tool_result = {"error": "Only the search_journal tool is available."}
+                if function["name"] not in {
+                    "search_journal",
+                    "get_evidence_details",
+                }:
+                    tool_result = {
+                        "error": (
+                            "Only the search_journal and get_evidence_details tools "
+                            "are available."
+                        )
+                    }
                 else:
                     raw_arguments = function.get("arguments", "{}")
                     try:
@@ -597,8 +686,15 @@ class JournalChat:
                             if isinstance(raw_arguments, str)
                             else raw_arguments
                         )
-                        tool_result = self._execute_search(arguments)
-                        source_ids.extend(tool_result["source_ids"])
+                        if function["name"] == "search_journal":
+                            tool_result = self._execute_search(arguments)
+                            source_ids.extend(tool_result["source_ids"])
+                            exposed_evidence_ids.update(tool_result["source_ids"])
+                        else:
+                            tool_result = self._execute_evidence_details(
+                                arguments,
+                                exposed_evidence_ids,
+                            )
                     except (json.JSONDecodeError, TypeError, ValueError) as exc:
                         tool_result = {"error": str(exc)}
 

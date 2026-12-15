@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import chat
+import evidence
 import retrieve
 
 
@@ -504,6 +505,225 @@ def test_search_journal_date_bounds_filter_results():
 
     assert result["source_ids"] == ["N002"]
     assert result["results"][0]["event_date"] == "2026-02-01"
+
+
+def test_chat_fetches_complete_evidence_details_and_supports_multiple_tool_calls():
+    item = evidence.EvidenceItem(
+        evidence_id="M001",
+        record_id="001",
+        record_type="medical_record",
+        evidence_type="lab_result",
+        journal_id="journal-1",
+        event_date="2026-02-01",
+        source_id="source-1",
+        source_text="Test name: Ferritin",
+        structured_values={
+            "test_name": "Ferritin",
+            "metadata": {"observed_on": date(2026, 2, 1)},
+        },
+        measurement={
+            "test_name": "Ferritin",
+            "raw_value": 42,
+            "unit": "ng/mL",
+            "reference_range": {"low": 15, "high": 150},
+        },
+        provenance={"source_table": "medical_records", "source_row": 4},
+    )
+    document = {
+        "id": item.evidence_id,
+        "text": item.source_text,
+        "date": item.event_date,
+        "source": "medical_record",
+        "evidence_item": item,
+    }
+
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+        docs = {item.evidence_id: document}
+
+        def search(self, query, method, k):
+            return [(item.evidence_id, 1.0, document)]
+
+    calls = []
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        assert [
+            tool["function"]["name"] for tool in kwargs["tools"]
+        ] == ["search_journal", "get_evidence_details"]
+        if len(calls) == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-search",
+                        "type": "function",
+                        "function": {
+                            "name": "search_journal",
+                            "arguments": '{"query":"ferritin","method":"keyword"}',
+                        },
+                    },
+                    {
+                        "id": "call-details",
+                        "type": "function",
+                        "function": {
+                            "name": "get_evidence_details",
+                            "arguments": '{"evidence_id":"M001"}',
+                        },
+                    },
+                ],
+            }
+
+        tool_messages = [message for message in messages if message["role"] == "tool"]
+        assert [message["tool_call_id"] for message in tool_messages] == [
+            "call-search",
+            "call-details",
+        ]
+        details = json.loads(tool_messages[1]["content"])
+        assert details == {
+            "evidence_id": "M001",
+            "record_id": "001",
+            "record_type": "medical_record",
+            "evidence_type": "lab_result",
+            "journal_id": "journal-1",
+            "event_date": "2026-02-01",
+            "source_id": "source-1",
+            "source_text": "Test name: Ferritin",
+            "structured_values": {
+                "test_name": "Ferritin",
+                "metadata": {"observed_on": "2026-02-01"},
+            },
+            "measurement": {
+                "test_name": "Ferritin",
+                "raw_value": 42,
+                "unit": "ng/mL",
+                "reference_range": {"low": 15, "high": 150},
+            },
+            "provenance": {"source_table": "medical_records", "source_row": 4},
+        }
+        return {"role": "assistant", "content": "The ferritin result is 42 ng/mL."}
+
+    fake_llm.supports_native_tools = True
+    answer, source_ids = chat.JournalChat(
+        StubRetriever(),
+        llm_fn=fake_llm,
+    ).ask("What was my ferritin result?")
+
+    assert answer == "The ferritin result is 42 ng/mL."
+    assert source_ids == ["M001"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"evidence_id": ""}, "non-empty evidence_id"),
+        ({"evidence_id": " M001"}, "non-empty evidence_id"),
+        ({"evidence_id": 12}, "non-empty evidence_id"),
+        ({"evidence_id": "M404"}, "Unknown evidence ID"),
+        ({"evidence_id": "M002"}, "was not returned by search_journal"),
+    ],
+)
+def test_evidence_details_reject_malformed_unknown_and_unexposed_ids(
+    arguments,
+    message,
+):
+    class StubRetriever:
+        docs = {
+            evidence_id: {
+                "evidence_item": evidence.EvidenceItem(
+                    evidence_id=evidence_id,
+                    record_id=evidence_id,
+                    record_type="journal_entry",
+                    evidence_type="journal_entry",
+                    journal_id="journal-1",
+                    event_date=None,
+                    source_id=None,
+                    source_text="Entry text",
+                )
+            }
+            for evidence_id in ("M001", "M002")
+        }
+
+    journal_chat = chat.JournalChat(StubRetriever())
+    with pytest.raises(ValueError, match=message):
+        journal_chat._execute_evidence_details(arguments, {"M001"})
+
+
+def test_evidence_details_exposure_is_reset_for_each_ask():
+    item = evidence.EvidenceItem(
+        evidence_id="M001",
+        record_id="001",
+        record_type="medical_record",
+        evidence_type="lab_result",
+        journal_id="journal-1",
+        event_date=None,
+        source_id=None,
+        source_text="Ferritin result",
+    )
+    document = {
+        "id": item.evidence_id,
+        "text": item.source_text,
+        "date": None,
+        "source": "medical_record",
+        "evidence_item": item,
+    }
+
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+        docs = {item.evidence_id: document}
+
+        def search(self, query, method, k):
+            return [(item.evidence_id, 1.0, document)]
+
+    calls = []
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "search-1",
+                    "type": "function",
+                    "function": {
+                        "name": "search_journal",
+                        "arguments": '{"query":"ferritin","method":"keyword"}',
+                    },
+                }],
+            }
+        if len(calls) == 2:
+            return {"role": "assistant", "content": "Found M001."}
+        if len(calls) == 3:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "details-2",
+                    "type": "function",
+                    "function": {
+                        "name": "get_evidence_details",
+                        "arguments": '{"evidence_id":"M001"}',
+                    },
+                }],
+            }
+
+        details_result = json.loads(messages[-1]["content"])
+        assert messages[-1]["tool_call_id"] == "details-2"
+        assert "was not returned by search_journal" in details_result["error"]
+        return {"role": "assistant", "content": "I cannot access those details."}
+
+    fake_llm.supports_native_tools = True
+    journal_chat = chat.JournalChat(StubRetriever(), llm_fn=fake_llm)
+
+    first_answer, first_sources = journal_chat.ask("Find ferritin.")
+    second_answer, second_sources = journal_chat.ask("Show M001 details.")
+
+    assert first_answer == "Found M001."
+    assert first_sources == ["M001"]
+    assert second_answer == "I cannot access those details."
+    assert second_sources == []
 
 
 def test_chat_preserves_followup_history_for_tool_decisions():
