@@ -221,7 +221,7 @@ class Retriever:
         elif method == "semantic":
             result = self.emb.search(query, k)
         elif method == "hybrid":
-            candidate_count = 20 if k is not None else None
+            candidate_count = max(20, k) if k is not None else None
             result = rrf(
                 [
                     self.bm25.search(query, candidate_count),

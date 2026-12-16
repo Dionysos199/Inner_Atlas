@@ -20,6 +20,19 @@ def test_chat_prompt_does_not_force_doctor_questions_for_completed_appointments(
     assert "Suggest questions to ask a doctor instead" not in chat.SYSTEM
 
 
+def test_chat_prompt_guides_longitudinal_health_history_synthesis():
+    prompt = " ".join(chat.SYSTEM.split())
+    assert 'search_journal with k=50 and sort="relevance"' in prompt
+    assert "Compare evidence across event dates and record types" in prompt
+    assert "make targeted follow-up searches" in prompt
+    assert "State event dates explicitly" in prompt
+    assert "cite source IDs" in prompt
+    assert "contradictions, plausible alternative explanations" in prompt
+    assert "information missing from the journal" in prompt
+    assert "Distinguish documented facts from interpretations" in prompt
+    assert "never as established causes" in prompt
+
+
 def test_classifier_accepts_a_completed_appointment_as_a_health_report():
     message = "I had an appointment today with an endocrinologist."
     result = chat.classify_personal_health_report(
@@ -475,6 +488,91 @@ def test_search_journal_newest_preserves_keyword_matches_beyond_top_k():
     assert result["results"][0]["event_date"] == "2026-12-06"
     assert len(result["results"]) == 21
     assert "N001" in result["source_ids"]
+
+
+def test_search_journal_k50_preserves_relevance_and_evidence_metadata():
+    item = evidence.EvidenceItem(
+        evidence_id="M050",
+        record_id="050",
+        record_type="medical_record",
+        evidence_type="lab_result",
+        journal_id="journal-1",
+        event_date="2026-02-01",
+        source_id="source-050",
+        source_text="Ferritin result",
+        provenance={
+            "source_table": "medical_records",
+            "source_row": 50,
+            "search_source": "medical_record:labs.csv#row50",
+        },
+    )
+    document = item.to_search_document()
+    later_document = {
+        "id": "M051",
+        "text": "Later but less relevant result",
+        "date": "2026-03-01",
+        "source": "medical_record:labs.csv#row51",
+    }
+
+    class StubRetriever:
+        METHODS = ("keyword", "semantic", "hybrid")
+        docs = {item.evidence_id: document, "M051": later_document}
+
+        def __init__(self):
+            self.search_k = []
+
+        def search(self, query, method, k):
+            self.search_k.append(k)
+            return [
+                (item.evidence_id, 1.0, document),
+                ("M051", 0.9, later_document),
+            ]
+
+    retriever = StubRetriever()
+    journal_chat = chat.JournalChat(retriever)
+    k_schema = chat.SEARCH_JOURNAL_TOOL["function"]["parameters"]["properties"]["k"]
+
+    result = journal_chat._execute_search({
+        "query": "ferritin",
+        "method": "keyword",
+        "k": 50,
+        "sort": "relevance",
+    })
+
+    assert k_schema["maximum"] == 50
+    assert retriever.search_k == [50]
+    assert result["source_ids"] == ["M050", "M051"]
+    assert [hit["id"] for hit in result["results"]] == ["M050", "M051"]
+    assert result["results"][0] == {
+        "id": "M050",
+        "event_date": "2026-02-01",
+        "source": "medical_record:labs.csv#row50",
+        "text": "Ferritin result",
+    }
+    details = journal_chat._execute_evidence_details(
+        {"evidence_id": "M050"},
+        set(result["source_ids"]),
+    )
+    assert details["provenance"] == {
+        "source_table": "medical_records",
+        "source_row": 50,
+        "search_source": "medical_record:labs.csv#row50",
+    }
+
+    journal_chat._execute_search({
+        "query": "ferritin",
+        "method": "keyword",
+        "sort": "relevance",
+    })
+    assert retriever.search_k[-1] == 5
+
+    with pytest.raises(ValueError, match="integer from 1 to 50"):
+        journal_chat._execute_search({
+            "query": "ferritin",
+            "method": "keyword",
+            "k": 51,
+            "sort": "relevance",
+        })
 
 
 def test_search_journal_date_bounds_filter_results():

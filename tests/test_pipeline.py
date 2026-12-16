@@ -717,6 +717,41 @@ def test_retrieval_and_chat():
     assert len(c.history) == 2
 
 
+def test_hybrid_candidate_pool_scales_with_k_and_preserves_ranking():
+    ranked_ids = [f"N{index:03d}" for index in range(1, 61)]
+
+    class RankedIndex:
+        def __init__(self):
+            self.requested_k = []
+
+        def search(self, query, k):
+            self.requested_k.append(k)
+            ranked = [(doc_id, 1.0) for doc_id in ranked_ids]
+            return ranked if k is None else ranked[:k]
+
+    retriever = retrieve.Retriever.__new__(retrieve.Retriever)
+    retriever.docs = {
+        doc_id: {
+            "id": doc_id,
+            "text": doc_id,
+            "date": "2026-01-01",
+            "source": "journal",
+        }
+        for doc_id in ranked_ids
+    }
+    retriever.bm25 = RankedIndex()
+    retriever.emb = RankedIndex()
+
+    broad_results = retriever.search("query", "hybrid", 50)
+    default_results = retriever.search("query", "hybrid")
+
+    assert [doc_id for doc_id, _, _ in broad_results] == ranked_ids[:50]
+    assert broad_results[25][0] == "N026"
+    assert [doc_id for doc_id, _, _ in default_results] == ranked_ids[:5]
+    assert retriever.bm25.requested_k == [50, 20]
+    assert retriever.emb.requested_k == [50, 20]
+
+
 def test_brief_traceability():
     entries, tl, _ = setup()
     text, used = brief.make_brief(tl, llm_fn=mock_chat)

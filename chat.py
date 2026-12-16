@@ -317,6 +317,14 @@ Rules:
   do not give preparation advice unless the user asks.
 - For questions about the latest or last occurrence, compare the journal dates in the
   context and cite the record with the latest date. These are journal event dates.
+- For broad longitudinal health-history, trend, or change-over-time questions, use
+  search_journal with k=50 and sort="relevance". Compare evidence across event dates
+  and record types, not only the most recent entries; make targeted follow-up searches
+  when important evidence is missing.
+- State event dates explicitly when available and cite source IDs. Identify evidence
+  that supports the answer, contradictions, plausible alternative explanations, and
+  information missing from the journal. Distinguish documented facts from interpretations;
+  describe possible associations as possibilities, never as established causes.
 - Use plain language a non-specialist can follow. Keep answers short."""
 
 CONDENSE = ("Rewrite the last user question as one standalone question, using the conversation "
@@ -348,7 +356,7 @@ SEARCH_JOURNAL_TOOL = {
                 "k": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 20,
+                    "maximum": 50,
                     "description": (
                         "Candidate count for semantic or hybrid search. Matching keyword "
                         "results are also returned to preserve recall."
@@ -474,8 +482,8 @@ class JournalChat:
             raise ValueError("search_journal requires a non-empty string query.")
         if method not in self.r.METHODS:
             raise ValueError("search_journal method must be keyword, semantic, or hybrid.")
-        if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 20:
-            raise ValueError("search_journal k must be an integer from 1 to 20.")
+        if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 50:
+            raise ValueError("search_journal k must be an integer from 1 to 50.")
         if sort not in {"relevance", "newest", "oldest"}:
             raise ValueError("sort must be relevance, newest, or oldest.")
         if date_from and date_to and date_from > date_to:
