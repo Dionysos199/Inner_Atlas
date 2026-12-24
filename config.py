@@ -26,8 +26,8 @@ if (
 ):
     raise ValueError("EXTRACTION_REQUEST_DELAY_SECONDS must be a non-negative number.")
 
-# Multilingual (Arabic, French, German, English). The course notebook used
-# all-MiniLM-L6-v2, which is English-only.
+# Multilingual (Arabic, French, German, English). The smaller
+# all-MiniLM-L6-v2 is English-only.
 EMBED_MODEL = os.environ.get(
     "EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 )

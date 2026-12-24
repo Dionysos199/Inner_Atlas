@@ -1,6 +1,6 @@
 """Chat over the journal with short-term memory and entry detection.
 
-Same idea as the course notebook's ContextChatEngine (retriever + memory + prompt
+Same idea as a context chat engine (retriever + memory + prompt
 + LLM), written out step by step so each stage can be measured, and pointed at a
 local Ollama model instead of a cloud API.
 """

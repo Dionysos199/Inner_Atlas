@@ -1,6 +1,6 @@
 """Entry text -> structured events, using a local model with a forced JSON schema.
 
-Two prompt versions so you can compare them (a result for the report):
+Two prompt versions so you can compare them:
   v1: instructions only
   v2: instructions plus one worked example
 """

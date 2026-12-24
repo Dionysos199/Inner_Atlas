@@ -1,14 +1,21 @@
-# Inner Atlas (local, privacy-preserving personal health journal)
+# Inner Atlas
 
-Entries in, structured timeline out, searchable with sources, appointment brief with citations.
-Built from the course RAG notebook (retriever + memory + prompt + LLM), rewritten step by step so each stage can be measured.
+**A personal health diary with an AI assistant.**
+
+Inner Atlas begins as an intimate diary: a place to write about your health in your own words, without having to sound like a doctor. Over time it grows into a personal archive that also holds consultations, lab results and research. An AI assistant helps you explore that history in conversation, with the evidence visible and the uncertainty intact.
+
+- **Traceability:** answers cite the dated diary entries and documents they draw on.
+- **Explicit uncertainty:** associations are leads, not proof. If the diary holds no evidence, the assistant is instructed to say so.
+- **Human control:** the assistant can suggest a diary entry in your own words. Only you can save it.
+
+Under the hood: entries in, structured timeline out, searchable with sources, appointment brief with citations. Each stage (retriever, memory, prompt, LLM) is written out step by step so it can be measured.
 
 ## Privacy rules
 - By default, text generation uses Ollama on your computer and embeddings are computed locally.
 - The app also offers external **OpenAI-compatible APIs**, **Google Gemini** through its OpenAI-compatible endpoint, and the **Anthropic Claude API**. This is a significant privacy risk for health data: the selected provider receives raw journal text for extraction, retrieved passages and questions for chat, and derived timeline events for briefs. The provider and its subprocessors may process, log, retain, or use submitted data according to their terms. HTTPS protects data in transit but does not prevent the provider from accessing it.
 - Before enabling an external provider, review its privacy, retention, and model-training policies and confirm that you have the required consent/authorization. Do not send real health data unless the provider is approved for that use. Prefer synthetic or carefully redacted data. The app requires an explicit acknowledgment before sending external LLM requests; this does not make the transfer private or compliant.
 - `data/sample_entries.csv` is synthetic. Keep your real entries only on your machine.
-- Never share `data/`, `output/timeline.csv`, or the gold sheet. For the report and portfolio use redacted or invented examples.
+- Never share `data/`, `output/timeline.csv`, or the gold sheet. For demos and screenshots use redacted or invented examples.
 - `ingest.redact()` is basic (emails, numbers). It does not remove names.
 
 ## Setup (once)
@@ -34,12 +41,12 @@ Extraction archives are stored locally under `output/timeline_cache/snapshots/`.
 CSV, JSON, or JSONL with `date` and `text` fields (one row per entry). Or a folder of files named like `2026-03-14.txt`.
 Global papers and notes: drop `.txt`, `.md` or `.pdf` into `data/library/`. Journal-specific research materials can be uploaded and removed from the Journal page.
 
-## Three days
-**Day 1 - extraction and timeline.** Run on the sample, then ~20 of your entries. Read every extracted event. Compare prompts v1 and v2. Fix the prompt, not the data. Run all entries and save the timeline.
-**Day 2 - retrieval, library, chat.** Build the index, compare keyword / semantic / hybrid by eye, add 3-5 papers, try the chat with follow-ups. Check it says "I can't find that in the journal" when it should.
-**Day 3 - brief, patterns, evaluation start.** Generate a brief and run the citation check. Export the gold sheet and label as many entries as you can. Write 30-40 queries.
-
-After day 3 you have a working prototype. The measured results (extraction F1, retrieval hit@k, citation rate) need the labeling to be finished.
+## Evaluation
+`evaluate.py` measures extraction F1, retrieval hit@k and citation rate.
+1. **Extraction:** run on the sample, then on about 20 of your entries. Read every extracted event and compare prompts v1 and v2. Fix the prompt, not the data.
+2. **Retrieval and chat:** compare keyword, semantic and hybrid search, and try follow-up questions. Check that the assistant says "I can't find that in the journal" when it should.
+3. **Brief:** generate a brief and run the citation check.
+4. **Measured results:** export the gold sheet, label entries by hand and write 30-40 queries. This labeling is not finished, so there are no measured results yet.
 
 ## What is tested and what is not
 Tested with mock models and fakes (`pytest`): Streamlit UI flows, SQLite journal/conversation stores, LLM provider clients, Gemini settings, parsing, date resolution, quote check, indexes, fusion, chat memory and tool calls, brief citation check, metrics, plot.
